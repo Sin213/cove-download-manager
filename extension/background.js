@@ -203,7 +203,7 @@ function sendNativeMessage(msg, requestId) {
   return browser.runtime.sendNativeMessage(HOST_NAME, msg).then((result) => {
     diagRecord("extension.background", "native_message_result", "INFO", {
       action,
-      status: action === "download_gofile_relay"
+      status: (action === "download_gofile_relay" || (action === "download" && buzzheavierDelivery(msg.url)))
         ? (result && ["ok", "error"].includes(result.status) ? result.status : "none")
         : (result && result.status) || "none",
     }, requestId);
@@ -771,6 +771,76 @@ function knownByteSize(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+// Validate the original spelling as well as URL's parsed components: URL repairs
+// dot segments, Unicode authorities, whitespace and backslashes before parsing.
+const buzzheavierPending = new Set();
+const BUZZHEAVIER_NATIVE_DEADLINE_MS = 30000;
+
+function buzzheavierDelivery(url) {
+  if (/Firefox\//.test(navigator.userAgent)) return false;
+  if (typeof url !== "string" || /[\\\s\p{C}@]/u.test(url)) return false;
+  const original = url.match(/^https:\/\/([^/?#]+)(\/d\/[A-Za-z0-9]{6,32})(?:\?v=[A-Za-z0-9._~-]{1,512})?$/);
+  if (!original) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password &&
+      !parsed.port && !parsed.hash && parsed.pathname === original[2] &&
+      (original[1] === parsed.hostname || original[1] === parsed.hostname + ":443") &&
+      /^(?!(?:www|w)\.)(?!xn--)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.buzzheavier\.com$/.test(parsed.hostname);
+  } catch { return false; }
+}
+
+function buzzheavierNonFileMime(value) {
+  const mime = String(value || "").split(";")[0].trim().toLowerCase();
+  return mime.startsWith("text/") || mime === "application/xhtml+xml" || mime === "application/json";
+}
+
+function buzzheavierFilename(disposition) {
+  const usable = value => typeof value === "string" && value.length > 0 && value.length <= 255 &&
+    !/[\\/\p{C}<>:"|?*]/u.test(value) && !value.includes("..") && !/[. ]$/.test(value) &&
+    !/^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(?:[ .]|$)/i.test(value);
+  const extended = disposition.match(/(?:^|;)\s*filename\*\s*=\s*(?:"UTF-8''([^"]*)"|UTF-8''([^;]*))/i);
+  if (extended) {
+    try {
+      const value = decodeURIComponent(extended[1] ?? extended[2].trim());
+      if (usable(value)) return value;
+    } catch { /* A malformed extended name may still have a safe fallback. */ }
+  }
+  const quoted = disposition.match(/(?:^|;)\s*filename\s*=\s*"([^"]*)"/i);
+  return quoted && usable(quoted[1]) ? quoted[1] : null;
+}
+
+async function proveBuzzheavierDelivery(url, totalBytes) {
+  if (!buzzheavierDelivery(url)) return null;
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch(url, { method: "GET", headers: { Range: "bytes=0-0" },
+      credentials: "omit", redirect: "manual", cache: "no-store",
+      referrerPolicy: "no-referrer", signal: controller.signal });
+    if (controller.signal.aborted || response.redirected ||
+        response.type === "opaqueredirect" || response.type === "opaque" ||
+        (response.status !== 206 && response.status !== 200)) return null;
+    const mime = response.headers.get("content-type");
+    if (!mime || buzzheavierNonFileMime(mime)) return null;
+    const range = response.headers.get("content-range") || "";
+    const length = response.headers.get("content-length") || "";
+    const match = response.status === 206 ? /^bytes 0-0\/(\d+)$/.exec(range) : /^(\d+)$/.exec(length);
+    const total = match ? knownByteSize(Number(match[1])) : null;
+    if (!total || (typeof totalBytes === "number" && totalBytes > 0 && total !== totalBytes)) return null;
+    return { total, filename: buzzheavierFilename(response.headers.get("content-disposition") || "") };
+  } catch {
+    // Fetch failures can contain the signed URL. Never retain their details.
+    return null;
+  } finally {
+    clearTimeout(deadline);
+    controller.abort();
+    // Stop the body without reading it or waiting on a server to finish it.
+    try { if (response && response.body) response.body.cancel().catch(() => {}); } catch {}
+  }
+}
+
 browser.downloads.onCreated.addListener((downloadItem) => {
   // Don't await here; the handler kicks off async work itself.
   handleCreated(downloadItem);
@@ -1021,6 +1091,9 @@ async function handleCreated(downloadItem) {
   if (isDomainExcluded(url)) return;
   if (gofilePending.has(url)) return;
   if (wasRecentlyIntercepted(url)) return;
+  const buzzheavier = buzzheavierDelivery(url);
+  if (buzzheavier && buzzheavierPending.has(url)) return;
+  if (buzzheavier && buzzheavierNonFileMime(downloadItem.mime)) return;
 
   // Size filter: only when the size is known. Small files are left to the
   // browser per the user's minimum-size setting.
@@ -1031,7 +1104,7 @@ async function handleCreated(downloadItem) {
   // Extension allowlist: only grab configured file types. An empty list
   // means "intercept everything".
   const exts = settings.interceptExtensions || [];
-  if (!browserFetch && exts.length && !exts.includes(downloadExtension(downloadItem))) return;
+  if (!browserFetch && !buzzheavier && exts.length && !exts.includes(downloadExtension(downloadItem))) return;
 
   interceptDownload(downloadItem);
 }
@@ -1190,6 +1263,7 @@ async function resumeBrowserDownload(dlId) {
 
 async function interceptDownload(downloadItem) {
   if (!isNormalContext(downloadItem)) return;
+  const buzzheavier = buzzheavierDelivery(downloadItem.url);
   const browserFetch = typeof CoveFuckingfast !== "undefined" && CoveFuckingfast.owns(downloadItem)
     ? CoveFuckingfast.armed : null;
   const ownedIdentity = { url: downloadItem.url, startTime: downloadItem.startTime };
@@ -1197,6 +1271,10 @@ async function interceptDownload(downloadItem) {
   if (!gofileDelivery && refuseGofileTarget(downloadItem.url)) return;
   if (gofileDelivery && gofilePending.has(downloadItem.url)) return;
   if (gofileDelivery) gofilePending.add(downloadItem.url);
+  if (buzzheavier) {
+    if (buzzheavierPending.has(downloadItem.url)) return;
+    buzzheavierPending.add(downloadItem.url);
+  }
   const dlId = downloadItem.id;
   pendingHandoffs.add(dlId);
   let paused = false;
@@ -1230,6 +1308,16 @@ async function interceptDownload(downloadItem) {
       } catch {}
     }
 
+    let buzzheavierProof = null;
+    if (buzzheavier) {
+      buzzheavierProof = await proveBuzzheavierDelivery(downloadItem.url, downloadItem.totalBytes);
+      if (!buzzheavierProof) {
+        await resumeOnce();
+        recentIntercepted.delete(downloadItem.url);
+        return;
+      }
+    }
+
     if (gofileDelivery) {
       gofileSession = await takeGofileSession(downloadItem);
       if (!gofileSession) {
@@ -1248,7 +1336,8 @@ async function interceptDownload(downloadItem) {
     }
 
     if (browserFetch && !filename) filename = browserFetch.hint || null;
-    if (!browserFetch && !gofileDelivery) console.log("Cove: sending download to native host", downloadItem.url);
+    if (buzzheavierProof && !downloadItem.filename) filename = buzzheavierProof.filename;
+    if (!browserFetch && !gofileDelivery) console.log("Cove: sending download to native host", buzzheavier ? "Buzzheavier download" : downloadItem.url);
 
     // Ask Cove before cancelling. Gofile keeps downloading during capture
     // and the native call; unsuccessful handoffs leave its copy untouched.
@@ -1278,21 +1367,39 @@ async function interceptDownload(downloadItem) {
       if (result === expired) return;
     } else {
       try {
-        result = await sendNativeMessage({
+        const userAgent = await userAgentField();
+        if (buzzheavier && endedHandoffs.has(dlId)) {
+          recentIntercepted.delete(downloadItem.url);
+          return;
+        }
+        const request = sendNativeMessage({
           action: "download",
           url: downloadItem.url,
           filename: filename,
           referrer: downloadItem.referrer || "",
           // Unknown is 0 on this protocol. Firefox reports -1 for a length it
           // does not know yet; the primary refuses a negative size outright.
-          fileSize: knownByteSize(downloadItem.totalBytes) ?? 0,
+          fileSize: knownByteSize(downloadItem.totalBytes) ?? (buzzheavierProof ? buzzheavierProof.total : 0),
           ...(browserFetch && browserFetch.directory ? {directory: browserFetch.directory} : {}),
-          ...(await userAgentField()),
+          ...userAgent,
         });
+        if (buzzheavier) {
+          let deadlineTimer;
+          try {
+            result = await Promise.race([
+              request,
+              new Promise(resolve => {
+                deadlineTimer = setTimeout(() => resolve(null), BUZZHEAVIER_NATIVE_DEADLINE_MS);
+              }),
+            ]);
+          } finally {
+            clearTimeout(deadlineTimer);
+          }
+        } else result = await request;
       } catch {}
     }
 
-    if (!browserFetch && !gofileDelivery) console.log("Cove: native host response", JSON.stringify(result));
+    if (!browserFetch && !gofileDelivery) console.log("Cove: native host response", buzzheavier ? "Buzzheavier download" : JSON.stringify(result));
 
     // A terminal browser event during the native wait must not grant stale
     // ownership or restart an item the user has already ended.
@@ -1346,7 +1453,7 @@ async function interceptDownload(downloadItem) {
         // silently when Cove is unavailable.
       }
       browser.downloads.erase({ id: dlId }).catch(() => {});
-      showNotification("Download sent to Cove", gofileDelivery ? "Gofile download" : filename || (browserFetch ? "Browser download" : downloadItem.url));
+      showNotification("Download sent to Cove", gofileDelivery ? "Gofile download" : buzzheavier ? "Buzzheavier download" : filename || (browserFetch ? "Browser download" : downloadItem.url));
     } else {
       // Match the released ordinary/Fuckingfast flow: hold dedup and the
       // claim until resume settles. Gofile remains protected by gofilePending.
@@ -1368,6 +1475,7 @@ async function interceptDownload(downloadItem) {
             "Update Cove to hand this Gofile download over. Firefox is keeping the download."});
         }
       }
+      else if (buzzheavier) console.error("Cove: Buzzheavier download left to browser");
       else if (result && typeof result.reason === "string" && result.reason.startsWith("gofile_") &&
                typeof result.message === "string") notifyGofileRefusal(result);
       else console.error(
@@ -1387,6 +1495,7 @@ async function interceptDownload(downloadItem) {
     pendingHandoffs.delete(dlId);
     endedHandoffs.delete(dlId);
     if (gofileDelivery) gofilePending.delete(downloadItem.url);
+    if (buzzheavier) buzzheavierPending.delete(downloadItem.url);
   }
 }
 
