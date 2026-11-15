@@ -179,7 +179,7 @@ def test_chrome_manifest_permissions_and_version_are_untouched(bundles):
     built = json.loads((bundles / "chrome" / "manifest.json").read_text())
     assert built["permissions"] == source["permissions"]
     assert built["host_permissions"] == source["host_permissions"]
-    assert built["version"] == source["version"] == "1.3.11"
+    assert built["version"] == source["version"] == "1.3.14"
     assert built["manifest_version"] == 3
 
 
@@ -736,8 +736,11 @@ _LISTINGS = {
 #
 # Firefox 1.4.10 was confirmed published on 2026-10-25, and 1.4.11 and 1.4.12
 # on 2026-11-03, via the public AMO API (current_version 1.4.12, status public).
+# On 2026-10-28 the Chrome developer dashboard showed 1.3.12, so Chrome 1.3.11
+# and 1.3.12 are shipped too. Chrome 1.3.13 was reported published on
+# 2026-11-15, which makes 1.3.14 the Chrome candidate.
 _SHIPPED = {
-    "chrome": ("1.3.9", "1.3.10"),
+    "chrome": ("1.3.9", "1.3.10", "1.3.11", "1.3.12", "1.3.13"),
     "firefox": ("1.4.8", "1.4.9", "1.4.10", "1.4.11", "1.4.12"),
 }
 
@@ -746,7 +749,7 @@ _SHIPPED = {
 # is not enough: it is an exhaustive blocklist, so a rollback to a number that
 # predates the list - Chrome 1.3.8, Firefox 1.4.7 - would pass it while still
 # being unuploadable.
-_PUBLISHED = {"chrome": "1.3.10", "firefox": "1.4.12"}
+_PUBLISHED = {"chrome": "1.3.13", "firefox": "1.4.12"}
 
 
 def _version_tuple(version):

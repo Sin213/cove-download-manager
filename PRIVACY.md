@@ -1,6 +1,6 @@
 # Privacy Policy - Cove Download Manager (browser extension)
 
-_Last updated: 2026-11-02_
+_Last updated: 2026-11-15_
 
 Cove Download Manager is a browser extension that hands downloads off to the
 Cove Download Manager desktop application running on the same computer. This
@@ -42,6 +42,10 @@ happens, it is called out.
   earlier versions of Cove may have stored cookies on your computer, which Cove attempts to clear when it starts and no longer restores into download tasks (see Cookies below). The download
   itself is a normal network request to that site.
   "Local handoff" describes how Cove is reached, not the download.
+- On Chrome, for a Buzzheavier download, the extension itself makes one request
+  before handing the download to Cove: a first-byte check of the download
+  address, sent without cookies or any sign-in. See "Buzzheavier downloads
+  (Chrome)" below.
 - Settings and a bounded diagnostics log are stored in your browser's local
   storage on your device.
 
@@ -109,6 +113,32 @@ and fixtures tested for this release, the size was reported as unknown at that
 moment for every download, including one whose server did declare a length, so
 the minimum did not apply to any of them. This is a limit of what the browser
 reports, and it may differ on other versions.
+
+### Buzzheavier downloads (Chrome)
+
+When you click Download File on a Buzzheavier page, Chrome starts a download
+from a Buzzheavier delivery address of the form
+`https://<name>.buzzheavier.com/d/<identifier>?v=<token>`. The extension treats
+an address as a Buzzheavier download only when it has exactly that shape. A
+Buzzheavier page address, a look-alike domain, and an address with a username,
+password, port, extra path or extra query parts are not treated this way.
+
+Before it asks Cove to take that download over, the extension sends one request
+of its own to that same address: a GET for the first byte (`Range: bytes=0-0`).
+The request carries no cookies, no Authorization header and no referrer, does
+not follow redirects, and is given up after 10 seconds. The extension reads only
+the response status and headers (content type, size and the suggested filename)
+to confirm that the address is a real file rather than a web page or an error,
+that its size matches what Chrome reported, and to learn the filename. The
+response body is discarded. The address contains a token that Buzzheavier issued
+for your download; the extension does not write the address or the token to the
+console, the diagnostics log or notifications.
+
+If the check fails, or Cove is closed, refuses, or does not answer within 30
+seconds, nothing is handed to Cove and Chrome's own download continues as
+normal. Chrome's copy is cancelled only after Cove accepts the download. The
+request goes only to Buzzheavier, the site you are already downloading from. No
+Buzzheavier account or API key is used. Firefox does not do this.
 
 ### Right-click downloads
 
@@ -238,6 +268,10 @@ For new downloads, Cove stores only that origin as the referrer in the download 
 
 If Cove cannot be reached on a right-click handoff, the extension falls back to
 letting the browser download the file, which likewise contacts that site.
+
+The one exception is the Chrome check for Buzzheavier downloads described under
+"Buzzheavier downloads (Chrome)": the extension itself requests the first byte
+of that download address from Buzzheavier, without cookies or any sign-in.
 
 No other network activity originates from this extension. There is no
 developer-controlled endpoint for it to contact.

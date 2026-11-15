@@ -5,14 +5,13 @@ deletes on every build.
 
 **This is a release candidate, not a submission.** It describes the Chrome
 bundle as it is built from the current source, at the candidate version
-**1.3.11** (`dist/cove-chrome-1.3.11.zip`). That version is the next patch
-above 1.3.10, which the public Store listing showed as the **published**
-version on 2026-09-12 (see
+**1.3.14** (`dist/cove-chrome-1.3.14.zip`). That version is the next patch
+above 1.3.13, which Sin reported as published on 2026-11-15; the developer
+dashboard had shown 1.3.12 on 2026-10-28. A version number that has been
+uploaded cannot be reused, so 1.3.14 is the lowest version this bundle may be
+uploaded under. The history below for 1.3.10 and 1.3.11 is kept as it was
+written (see
 [External evidence](#5-historical-rejection-context-and-unresolved-external-evidence)).
-A published version number cannot be reused, so 1.3.11 is the lowest version
-this bundle may be uploaded under. That still does not rule out a newer upload
-sitting in review, which the public page never shows; confirm on the developer
-dashboard before uploading.
 
 Nothing here means Google has approved anything.
 
@@ -49,6 +48,10 @@ Features:
 
 • Downloads that the browser reports as incognito are left to the browser; Cove does not take them over
 
+• Chrome's own copy is paused while Cove is asked to take a download over, then cancelled once Cove accepts, so you get one copy. If Cove is closed or refuses, Chrome's copy resumes and finishes as normal
+
+• Buzzheavier downloads started from the site's own Download File button can be taken over by Cove. Before Chrome's copy is cancelled, the extension makes one small request for the first byte of the download address, sent without cookies or any sign-in, to confirm that it is a real file and not a web page or an error. If that check fails, Chrome's download carries on as normal
+
 • Interception can be toggled with a keyboard shortcut, restricted to chosen file types, switched off for domains you list, and held to a minimum file size whenever the browser gives a usable size at the start of a download. When the browser reports the size as unknown, the minimum cannot be applied and a smaller file may still be taken over
 
 What this extension does not do:
@@ -56,6 +59,10 @@ What this extension does not do:
 It does not extract video from streaming sites, does not assemble video from playlists or fragments, and does not bypass any site's access restrictions. The Cove button can appear on a playing video whose address turns out not to be a plain file, and pressing it then reports that no video was found rather than downloading anything.
 
 Support depends on how a site serves its media, so it will not work everywhere.
+
+What's new in version 1.3.14:
+
+Buzzheavier downloads can now be taken over by Cove. When you click Download File on a Buzzheavier page, Chrome starts the download and the extension offers it to the Cove desktop app. Before it does, it checks the download address with one small request for the first byte, sent without your cookies or any sign-in, to make sure the address is a real file and not a web page or an error message. If the check fails, or Cove is closed or refuses, Chrome's own download keeps going. No Buzzheavier account or API key is used.
 
 The free Cove Download Manager desktop app is required, because it is the download engine. Install Cove, launch it once, then use "Test Connection to Cove" in the extension to link them.
 
@@ -141,8 +148,9 @@ Limits to be honest about in any copy:
 ## 3. Permissions and local data use
 
 Permission justifications for the dashboard. The `cookies` permission is no
-longer requested, so its row is removed; the other justifications are unchanged,
-and no permission is added.
+longer requested, so its row is removed. The `<all_urls>` row now also names the
+Buzzheavier check; the other justifications are unchanged, and no permission is
+added.
 
 | Permission | Justification |
 | --- | --- |
@@ -151,7 +159,7 @@ and no permission is added.
 | `contextMenus` | The "Download with Cove" entry. |
 | `notifications` | Report that a handoff succeeded or failed. |
 | `storage` | Settings and a bounded local diagnostics log. |
-| `host_permissions: <all_urls>` | A download can start on any site, and the in-page button has to be able to appear on any site with a video. |
+| `host_permissions: <all_urls>` | A download can start on any site, and the in-page button has to be able to appear on any site with a video. The same access lets the extension make its one first-byte check of a Buzzheavier download address before it hands that download to Cove. |
 
 Local data use, in the terms the Store's user-data policy uses:
 
@@ -165,6 +173,18 @@ Local data use, in the terms the Store's user-data policy uses:
 - A handoff passes the download address, a filename, the referrer, and
   the user-agent to the local desktop app, which then
   contacts the download's origin to fetch the file.
+- For a Buzzheavier download address only, the extension makes one request of
+  its own before handing the download to Cove. The address must be an `https`
+  address on a `*.buzzheavier.com` host with the path `/d/` followed by an
+  identifier and at most one `v=` token, which is the address Chrome receives
+  from the site's Download File button. The request is a GET for the first byte
+  (`Range: bytes=0-0`), sent without cookies or other credentials, without a
+  referrer, without following redirects, and with a 10 second limit. The
+  extension reads the status and the content type, length, range and suggested
+  filename headers, and discards the body. The address carries a token issued
+  by Buzzheavier, so for these downloads the extension writes no address or
+  token to the console, the diagnostics log or notifications. The request goes
+  only to Buzzheavier, which is the site Chrome is already downloading from.
 - Settings and a 300-entry sanitised diagnostics ring are stored in
   `storage.local`. Addresses, titles, filenames, cookies, referrers, and
   user-agent strings are dropped by field name before an entry is written.
@@ -198,6 +218,9 @@ Every claim in section 1 that is about behaviour, and where it is enforced.
 | No stream download route in Chrome | `extension/background.js` message dispatch; the send lives in `extension/media-sites.js` | "Chrome answers the legacy stream download instead of forwarding it" |
 | Chrome requests no `webRequest` | `extension/manifest.chrome.json` | `test_chrome_manifest_still_requests_no_webrequest` |
 | 16 connections per file | `cove/config.py:32`, `cove/config.py:135` | - |
+| Buzzheavier downloads are recognised only for the exact delivery address shape, and only on Chrome | `extension/background.js` `buzzheavierDelivery`, `handleCreated` | `tests/extension_buzzheavier.test.js` |
+| The Buzzheavier check is one credential-free first-byte request; a failed check, a refusal, an unanswered handoff or Cove being closed leaves Chrome's download running | `extension/background.js` `proveBuzzheavierDelivery`, `interceptDownload` (30 second native deadline) | `tests/extension_buzzheavier.test.js` |
+| Chrome's copy is cancelled only after Cove accepts, and the Buzzheavier address and token are never logged or shown | `extension/background.js` `interceptDownload` | `tests/extension_buzzheavier.test.js` |
 | Referrer and user-agent are passed on; cookies are not read or sent | `extension/background.js` native payload; `cove/single_instance.py` | `tests/extension_background.test.js` |
 | Downloads the browser reports as incognito are left to the browser | `extension/background.js` `handleCreated`, `pillIdentityAllowed`, context-menu handler | `tests/extension_background.test.js`; manual proof pending |
 | The in-page button is withheld on an excluded site, live | `extension/content/media-tab.js` pill admission; `extension/background.js` `resolvePillPermission` | `tests/extension_media_tab.test.js`, `tests/extension_background.test.js` |
@@ -331,30 +354,45 @@ and 1.4.10 add is the A2 half, the exclude-site action and its confirmation.
       page content locally to place the in-page button, and local-only processing
       still requires disclosure. Remove any cookie declaration the dashboard still
       holds for this version.
+- [ ] 1.3.14: confirm on the dashboard that 1.3.14 is unused, paste the section
+      7 release notes into the description, and update the `<all_urls>`
+      justification and the privacy-practices disclosure with the section 7
+      text. Point the privacy policy field at the updated `PRIVACY.md`.
 - [ ] Re-check the description against section 4 after any behaviour change.
 
-## 7. Release notes for 1.3.11
+## 7. Release notes for 1.3.14
 
 The Store has no per-version release-notes field; this is the text to use if the
 description's "What's new" area or a changelog entry is updated.
 
 ```text
-Use the menu beside "Download with Cove" to exclude the current site.
+New: Buzzheavier downloads can be taken over by Cove.
 
-Cove opens its own confirmation page before saving the exclusion. The page names the site it is about to exclude, and no setting changes until you choose "Exclude site" there. Choosing "Cancel", or closing the page, leaves your settings exactly as they were.
+Click Download File on a Buzzheavier page as usual. Chrome starts the download and the extension offers it to the Cove desktop app. Before it does, the extension checks the download address with one small request for the first byte, sent without cookies or any sign-in, to make sure it is a real file and not a web page or an error message. If that check fails, or Cove is closed, refuses or does not answer, Chrome's own download keeps going and nothing is lost. Chrome's copy is cancelled only after Cove accepts the download.
 
-A confirmed exclusion takes effect on pages that are already open, without a reload: the in-page button disappears from that site. Remove the entry under Excluded Domains in the extension's options to get the button back.
-
-The site that gets excluded is the one in the address bar. A video player embedded from another site, or the server the video itself is served from, cannot put its own name on the exclusion.
-
-Saving the options page preserves an exclusion that was confirmed from another tab while the options page was open, and the unrelated change you made there is still saved.
-
-The `cookies` permission is no longer requested, and the extension no longer reads or sends cookies. No permission is added.
+No Buzzheavier account or API key is used, and no permission is added.
 ```
 
-The previous version, 1.3.10, is where the in-page button began respecting
-Excluded Domains. That change is already published and is not re-announced
-here.
+Earlier versions, already uploaded, added the small-file fix (1.3.13) and the
+exclude-site action (1.3.11) and are not re-announced here.
+
+### Permission justification (dashboard field)
+
+Replace the `host_permissions` justification with:
+
+```text
+A download can start on any site, and the in-page button has to be able to appear on any site with a video. The same access lets the extension make one first-byte check of a Buzzheavier download address before it hands that download to Cove.
+```
+
+No other justification changes and no permission is added.
+
+### Privacy disclosure (dashboard field and PRIVACY.md)
+
+```text
+For a download from Buzzheavier, the extension makes one request of its own before handing the download to Cove: a request for the first byte of the download address, sent without cookies, sign-in details or a referrer. It reads only the response headers to confirm the address is a real file, and discards the body. The request goes only to Buzzheavier, the site you are already downloading from. The address contains a token issued by Buzzheavier; the extension does not write it to its logs or notifications. Nothing is sent to the developer.
+```
+
+`PRIVACY.md` carries the full text under "Buzzheavier downloads (Chrome)".
 
 ## Official policy references
 
