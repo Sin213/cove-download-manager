@@ -342,20 +342,23 @@ jobs:
           VERSION="${{ steps.ver.outputs.version }}"
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<'NOTESEOF'
-          ## What's new in 3.7.5
+          ## What's new in 3.7.6
 
-          A fix release for choosing files from a MEGA folder or a Gofile share.
+          Maintenance release synchronizing the Cove project
+          with its latest Chrome extension source.
 
-          ### Fixed
+          ### Chrome extension 1.3.14
 
-          - **MEGA folder downloads no longer fail silently.** After choosing files from a MEGA folder and clicking Download Selected, the window closed, nothing was added to the list and no message appeared. The selected files now queue as expected. Gofile share lists used the same code and had the same problem, so they are fixed too.
-          - **You are told when files are already in your list.** If every selected MEGA file was already queued, Cove used to do nothing and say nothing. It now shows a notice, and when only some files were already queued it says how many were skipped. Files are still never added twice.
-          - **Safer error reporting.** If adding files from a MEGA folder or Gofile share fails unexpectedly, Cove records only the kind of error in its log, never links, folder keys or account details, and still shows a clear message.
+          - Added Buzzheavier download support.
+          - Validates Buzzheavier download addresses before takeover.
+          - Preserves the browser download when validation fails.
+          - Updated privacy documentation.
 
           ### Notes
 
-          - The browser extension is published separately, on its own schedule and through the two stores; this desktop release neither contains nor updates it.
-          - On Linux, Cove uses `aria2` from your system (the .deb declares its dependencies). The Windows builds bundle aria2 and yt-dlp.
+          - No new desktop features or download engine changes.
+          - Chrome and Firefox extensions are published separately.
+          - This desktop release does not update browser extensions.
 
           ## Downloads
 
