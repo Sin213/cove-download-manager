@@ -357,8 +357,7 @@ jobs:
           ### Notes
 
           - No new desktop features or download engine changes.
-          - Chrome and Firefox extensions are published separately.
-          - This desktop release does not update browser extensions.
+          - The browser extension is published separately, on its own schedule and through the two stores; this desktop release neither contains nor updates it.
 
           ## Downloads
 
