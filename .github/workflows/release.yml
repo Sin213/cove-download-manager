@@ -342,21 +342,31 @@ jobs:
           VERSION="${{ steps.ver.outputs.version }}"
           NOTES_FILE="$(mktemp)"
           cat > "$NOTES_FILE" <<'NOTESEOF'
-          ## What's new in 3.7.6
+          ## What's new in 3.8.0
 
-          Maintenance release synchronizing the Cove project
-          with its latest Chrome extension source.
+          Cove now downloads videos from Wikimedia Commons and Archive.org pages, alongside YouTube.
 
-          ### Chrome extension 1.3.14
+          ### New
 
-          - Added Buzzheavier download support.
-          - Validates Buzzheavier download addresses before takeover.
-          - Preserves the browser download when validation fails.
-          - Updated privacy documentation.
+          - **Wikimedia Commons and Archive.org video pages.** Paste a Commons `File:` page or an Archive.org `details` page and Cove downloads the video with its built-in yt-dlp support. Public videos need no account or cookies, and each page adds one file to your list.
+          - **Automatic routing.** Downloads from these pages are filed as Videos, so your Videos folder or the Auto-sort by category setting applies to them.
+          - **Accurate media extensions.** The saved file keeps the extension of what was actually delivered, such as .webm, .ogv or .mpg, instead of a provisional .mp4.
+
+          ### Improved
+
+          - **Safer temporary output.** yt-dlp now writes its scratch and temporary files only inside Cove's private work folder for that download, and only the finished file is published to your download folder.
+          - **Safer filenames.** Titles that Windows reserves as device names are replaced with a safe name, and long titles are shortened so the real extension still fits.
+
+          ### Known limits
+
+          - These downloads rely on yt-dlp's Archive.org and Wikimedia extractors, so what works depends on the bundled yt-dlp version and on those sites.
+          - An Archive.org link to a single file (`details/ITEM/FILE`) works only for items that yt-dlp lists as several files. For single-video items yt-dlp returns nothing and Cove shows an error. Use the item page link (`details/ITEM`) instead.
+          - An Archive.org item page downloads the one format yt-dlp selects first, which can be an older format such as MPEG-1 (.mpg) rather than MP4.
+          - Unless you supply a name, the file name comes from the page address (the Commons file name or the Archive.org item name), not from the video title.
+          - Sites can block automated requests. For example, YouTube sometimes asks you to sign in from some networks, and Cove cannot get past that.
 
           ### Notes
 
-          - No new desktop features or download engine changes.
           - The browser extension is published separately, on its own schedule and through the two stores; this desktop release neither contains nor updates it.
 
           ## Downloads
