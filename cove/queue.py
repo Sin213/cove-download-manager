@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from typing import Optional
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QCoreApplication, QObject, QProcess, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from . import db, debrid, dedup, diagnostics, gofile, netiface, torrent
 from .aria2 import Aria2Error, Aria2RPC, Aria2RpcError, bittorrent_enabled, generate_gid
@@ -5316,15 +5316,14 @@ class QueueManager(QObject):
                 self._fail_task(t.id, f"Could not prepare private output directory: {exc}")
                 return
 
-        stem = os.path.splitext(requested)[0]
-        # Literal % in the directory or stem would be parsed as yt-dlp
-        # output-template fields; %% is yt-dlp's escape for a literal %.
-        escaped_dir = str(run_work.path).replace("%", "%%")
-        escaped_stem = stem.replace("%", "%%")
-        output_template = os.path.join(escaped_dir, f"{escaped_stem}.%(ext)s")
+        # An absolute -o overrides configured home/temp paths without changing
+        # where relative config files live. yt-dlp expands variables once,
+        # then interprets % fields, so dollars in the value stay literal.
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert("COVE_YTDLP_WORK", str(run_work.path).replace("%", "%%"))
         cmd = ytdlp_command(
             t.url,
-            output_template,
+            os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s"),
             executable=executable,
             source_address=source_address,
             cookies=t.cookies,
@@ -5333,6 +5332,7 @@ class QueueManager(QObject):
         )
 
         proc = QProcess(self)
+        proc.setProcessEnvironment(environment)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         self._extractor_procs[t.id] = proc
         self._extractor_output[t.id] = ""

@@ -3449,6 +3449,9 @@ class _FakeQProcess:
     def setProcessChannelMode(self, mode):
         self.channel_mode = mode
 
+    def setProcessEnvironment(self, environment):
+        self.environment = environment
+
     def state(self):
         if self.finish_on_state_check:
             self.finish_on_state_check = False
@@ -3528,9 +3531,13 @@ def _hls_private_path(proc):
     return Path(proc.args[-1])
 
 
+_EXTRACTOR_TEMPLATE = os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s")
+
+
 def _extractor_private_path(proc):
     template = proc.args[proc.args.index("-o") + 1]
-    return Path(template.replace("%(ext)s", "mp4"))
+    expanded = template.replace("${COVE_YTDLP_WORK}", proc.environment.value("COVE_YTDLP_WORK"))
+    return Path(expanded % {"ext": "mp4"})
 
 
 def _assert_no_work_dirs(tmp_path):
@@ -3668,7 +3675,7 @@ def test_media_binding_any_keeps_golden_launch(media_binding_env, tmp_path, monk
             "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
             f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
             "bv*[height<=1080]+ba/b[height<=1080]/b", "--referer", "https://example.com/",
-            "--user-agent", "TestUA", "-o", str(_extractor_private_path(proc)).replace(".mp4", ".%(ext)s"), task.url,
+            "--user-agent", "TestUA", "-o", _EXTRACTOR_TEMPLATE, task.url,
         ]
     for option in ("--ignore-config", "--no-plugin-dirs", "--use-extractors", "--source-address", "--break-match-filters", "-local_addr"):
         assert option not in proc.args
@@ -3838,7 +3845,7 @@ def test_media_binding_extractor_exact_argv(media_binding_env, tmp_path, monkeyp
         "--merge-output-format", "mp4", "--no-overwrites", "--no-post-overwrites",
         "--progress", "--print", f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f", _BOUND_MEDIA_FORMAT, "--referer", "https://example.com/", "--user-agent", "TestUA",
-        "-o", str(_extractor_private_path(proc)).replace(".mp4", ".%(ext)s"), task.url,
+        "-o", _EXTRACTOR_TEMPLATE, task.url,
     ]
     assert isinstance(proc.args, list)
     assert proc.args.count("--use-extractors") == 1
@@ -4033,7 +4040,7 @@ def test_media_binding_any_ftp_keeps_original_argv(media_binding_env, tmp_path):
         "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
-        str(_extractor_private_path(proc)).replace(".mp4", ".%(ext)s"), task.url,
+        _EXTRACTOR_TEMPLATE, task.url,
     ]
 
 
@@ -4313,7 +4320,7 @@ def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_p
         "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
-        str(_extractor_private_path(proc)).replace(".mp4", ".%(ext)s"), task.url,
+        _EXTRACTOR_TEMPLATE, task.url,
     ]
     assert "--use-extractors" not in proc.args
 
@@ -4345,9 +4352,8 @@ def test_fake_extractor_pause_preserves_and_resume_reuses_private_work(
     resumed_private = _extractor_private_path(resumed_proc)
     assert resumed_proc is not paused_proc
     assert resumed_private.parent == work_path
-    assert resumed_proc.args[resumed_proc.args.index("-o") + 1] == str(
-        work_path / "movie.%(ext)s"
-    )
+    assert resumed_proc.args[resumed_proc.args.index("-o") + 1] == _EXTRACTOR_TEMPLATE
+    assert resumed_private == private
     assert partial.read_bytes() == partial_bytes
 
     paused_proc.finish(-15)
@@ -4811,6 +4817,98 @@ def test_fake_hls_concurrent_collision_tasks_publish_unique_files(
     assert (tmp_path / first.filename).read_bytes() == (b"first" if first.filename == "movie.mp4" else b"second")
     assert (tmp_path / second.filename).read_bytes() == (b"first" if second.filename == "movie.mp4" else b"second")
     _assert_no_work_dirs(tmp_path)
+
+
+@pytest.mark.parametrize(("requested", "published"), [
+    ("$COVE_FIXTURE.mp4", "$COVE_FIXTURE.mp4"),
+    ("${COVE_FIXTURE}.mp4", "${COVE_FIXTURE}.mp4"),
+    ("part..two.mp4", "part..two.mp4"),
+    ("../folder/clip.mp4", "clip.mp4"),
+    ("~home.mp4", "~home.mp4"),
+    ("-clip.mp4", "-clip.mp4"),
+    ("%(title)s.mp4", "%(title)s.mp4"),
+    ("Café 東京 $ 50%.mp4", "Café 東京 $ 50%.mp4"),
+])
+def test_extractor_keeps_names_out_of_private_template(
+    queue_env, fake_process, tmp_path, monkeypatch, requested, published
+):
+    monkeypatch.setenv("COVE_FIXTURE", "../elsewhere/file")
+    destination = tmp_path / "Videos $COVE_FIXTURE 100%"
+    queue, _rpc, db_path = queue_env()
+    task, proc = _start_extractor(queue, fake_process, destination, requested)
+    work = queue._extractor_work[task.id]
+    template = proc.args[proc.args.index("-o") + 1]
+    monkeypatch.setenv("COVE_YTDLP_WORK", proc.environment.value("COVE_YTDLP_WORK"))
+    private = Path(os.path.expandvars(template) % {"ext": "mp4"})
+    assert private == work.path / "movie.mp4"
+    private.write_bytes(b"media")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    proc.finish(0)
+
+    assert task.status == "completed"
+    assert task.filename == published
+    assert Path(task.output_path) == destination / published
+    assert (destination / published).read_bytes() == b"media"
+    assert _persisted_row(db_path, task.id)["filename"] == published
+    _assert_no_work_dirs(destination)
+
+
+@pytest.mark.skipif(not shutil.which("yt-dlp"), reason="requires native yt-dlp")
+@pytest.mark.parametrize(("case", "folder", "name"), [
+    ("home", "Videos", "$COVE_FIXTURE.mp4"),
+    ("temp", "Videos ${COVE_FIXTURE} %(title)s", "clip.mp4"),
+    ("both", "Videos $COVE_FIXTURE", "${COVE_FIXTURE}.mp4"),
+    ("archive", "Videos", "clip.mp4"),
+    ("webm", "Videos", "alternate.mp4"),
+])
+def test_extractor_isolates_configured_paths_and_relative_archive(
+    queue_env, tmp_path, monkeypatch, case, folder, name
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("COVE_FIXTURE", "../elsewhere/file")
+    config_file = tmp_path / "config/yt-dlp/config"
+    config_file.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    sentinel = shared / "movie.mp4"
+    sentinel.write_bytes(b"unrelated")
+    options = ["--ignore-config --no-plugin-dirs --no-cache-dir --enable-file-urls",
+               "--download-archive history.txt"]
+    if case in ("home", "both"):
+        options.append(f'-P "home:{outside.as_posix()}"')
+    if case in ("temp", "both"):
+        options.append(f'-P "temp:{shared.as_posix()}"')
+    if case == "archive":
+        options.append("--skip-download --force-write-archive")
+    config_file.write_text("\n".join(options), encoding="utf-8")
+
+    source = tmp_path / ("local.webm" if case == "webm" else "local.mp4")
+    source.write_bytes(b"local fixture")
+    destination = tmp_path / folder
+    queue, _rpc, _db = queue_env()
+    tid = queue.add_url("https://youtu.be/fake", out_dir=str(destination), filename=name)
+    task = queue.tasks[tid]
+    task.url = source.as_uri()
+    queue._launch_extractor(task)
+    proc = queue._extractor_procs[tid]
+    assert proc.waitForFinished(20000), proc.errorString()
+    assert proc.exitCode() == 0, task.error
+    assert (tmp_path / "history.txt").read_bytes()
+    assert not outside.exists()
+    assert sentinel.read_bytes() == b"unrelated"
+    assert list(shared.iterdir()) == [sentinel]
+    if case == "archive":
+        assert task.status == "error"
+        assert not task.output_path
+        assert list(destination.iterdir()) == []
+    else:
+        assert task.status == "completed"
+        assert Path(task.output_path) == destination / name
+        assert (destination / name).read_bytes() == source.read_bytes()
+    _assert_no_work_dirs(destination)
 
 
 def test_fake_extractor_collision_publishes_reported_final_path(
