@@ -9,6 +9,7 @@ import errno
 import ast
 import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -4307,6 +4308,19 @@ def test_media_binding_extractor_non_youtube_refused_before_other_gates(media_bi
     assert url not in task.error + repr(env[4])
 
 
+@pytest.mark.parametrize("url", [
+    "https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm",
+    "https://archive.org/details/Popeye_forPresident",
+])
+def test_media_binding_refuses_allowlisted_media_pages(media_binding_env, tmp_path, url):
+    env = media_binding_env
+    task = _media_task(env, tmp_path, "yt-dlp", url)
+    env[0]._launch(task)
+    _assert_media_refused(env, task, tmp_path, _MEDIA_URL_REFUSAL)
+    assert task.error == _MEDIA_URL_REFUSAL
+    assert [kw["reason"] for _args, kw in env[4] if "reason" in kw] == ["media_url_unsupported"]
+
+
 def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_path):
     env = media_binding_env
     env[0].settings.torrent_network_interface = ""
@@ -4929,6 +4943,271 @@ def test_fake_extractor_collision_publishes_reported_final_path(
     assert task.filename == selected.name
     assert existing.read_bytes() == b"original"
     assert selected.read_bytes() == b"extractor output"
+    assert _persisted_row(db_path, task.id)["filename"] == selected.name
+    _assert_no_work_dirs(tmp_path)
+
+
+@pytest.mark.parametrize(("url", "stem", "ext"), [
+    ("https://commons.wikimedia.org/wiki/File:%24HOME-%24%7BX%7D-50%25.webm",
+     "$HOME-${X}-50%", "webm"),
+    ("https://archive.org/details/edition.2_final", "edition.2_final", "ogv"),
+])
+def test_media_page_uses_fixed_private_output_and_publishes_derived_name(
+    queue_env, fake_process, tmp_path, monkeypatch, url, stem, ext
+):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("X", "../elsewhere/file")
+    destination = tmp_path / "Videos 100%"
+    queue, _rpc, db_path = queue_env()
+    tid = queue.add_url(url, out_dir=str(destination))
+    task = queue.tasks[tid]
+    assert task.filename == f"{stem}.mp4"
+    queue._launch_extractor(task)
+    proc = fake_process.instances[-1]
+    template = proc.args[proc.args.index("-o") + 1]
+    assert template == _EXTRACTOR_TEMPLATE
+    monkeypatch.setenv("COVE_YTDLP_WORK", proc.environment.value("COVE_YTDLP_WORK"))
+    private = Path(os.path.expandvars(template) % {"ext": ext})
+    assert private == queue._extractor_work[tid].path / f"movie.{ext}"
+    assert private.parent.parent == destination
+    private.write_bytes(b"media")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    proc.finish(0)
+
+    published = destination / f"{stem}.{ext}"
+    assert task.status == "completed"
+    assert Path(task.output_path) == published
+    assert task.filename == published.name
+    assert published.read_bytes() == b"media"
+    assert _persisted_row(db_path, tid)["filename"] == published.name
+    _assert_no_work_dirs(destination)
+
+
+@pytest.mark.parametrize("reported", [True, False])
+@pytest.mark.parametrize(("requested", "stem", "ext"), [
+    ("clip.mp4", "clip", ".webm"),
+    ("clip", "clip", ".webm"),
+    ("my.clip.v2.mp4", "my.clip.v2", ".webm"),
+    ("..webm", "..webm", ".webm"),
+    (".webm", ".webm", ".webm"),
+    (".hidden", ".hidden", ".webm"),
+    ("...", "video", ".webm"),
+    ("..mp4", "..mp4", ".webm"),
+    ("東京.café.mp4", "東京.café", ".webm"),
+    ("NUL .preview.mp4", "video", ".webm"),
+    ("a" * 255, "a" * 251, ".ogv"),
+])
+def test_media_page_requested_stem_survives_publication(
+    queue_env, fake_process, tmp_path, monkeypatch, requested, stem, ext, reported
+):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    queue, _rpc, db_path = queue_env()
+    tid = queue.add_url("https://archive.org/details/item", filename=requested, out_dir=str(tmp_path))
+    task = queue.tasks[tid]
+    intake = validate_public_filename(task.filename)
+    assert intake == stem + ".mp4"
+    queue._launch_extractor(task)
+    proc = fake_process.instances[-1]
+    private = _extractor_private_path(proc).with_suffix(ext)
+    private.write_bytes(b"finished")
+    if reported:
+        proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    proc.finish(0)
+
+    assert task.status == "completed", task.error
+    assert validate_public_filename(task.filename) == stem + ext
+    assert os.path.splitext(task.filename)[0] == os.path.splitext(intake)[0]
+    assert len(os.fsencode(task.filename)) <= 255
+    assert Path(task.output_path) == tmp_path / task.filename
+    assert Path(task.output_path).read_bytes() == b"finished"
+    assert _persisted_row(db_path, tid)["filename"] == task.filename
+    _assert_no_work_dirs(tmp_path)
+
+
+@pytest.mark.parametrize("report", ["actual", "missing", "stale_collision"])
+@pytest.mark.parametrize(("ext", "use_requested"), [(".webm", False), (".webm", True), (".ogv", True)])
+@pytest.mark.parametrize("multibyte", [False, True])
+def test_media_page_fits_name_at_intake_and_publication(
+    queue_env, fake_process, tmp_path, monkeypatch, report, ext, use_requested, multibyte
+):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    # Two units in the platform's filename encoding, crossing the WebM boundary.
+    char = ("😀" if os.name == "nt" else "é") if multibyte else "aa"
+    stem = "a" * 248 + char + "x" if use_requested else "a" * 249 + char
+    long_title = stem + "extra"
+    if use_requested:
+        url = "https://archive.org/details/item"
+        requested = long_title + ext
+    else:
+        url = f"https://commons.wikimedia.org/wiki/File:{long_title}.webm"
+        requested = None
+    queue, _rpc, db_path = queue_env()
+    tid = queue.add_url(url, filename=requested, out_dir=str(tmp_path))
+    task = queue.tasks[tid]
+    assert task.filename == stem + ".mp4"
+    queue._launch_extractor(task)
+    proc = fake_process.instances[-1]
+    private = _extractor_private_path(proc).with_suffix(ext)
+    private.write_bytes(b"finished")
+    if use_requested:
+        fitted = stem if ext == ".ogv" else stem[:-1]
+        assert output_paths._filename_component_length(fitted + ext) == 255
+    else:
+        fitted = "a" * (249 if multibyte else 250)
+    expected = tmp_path / (fitted + ext)
+    if report == "actual":
+        proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    elif report == "stale_collision":
+        proc.emit_output(f"{FINAL_PATH_MARKER}{private.with_suffix('.mp4')}\n")
+        original = expected
+        original.write_bytes(b"existing")
+        expected = tmp_path / ("a" * (251 - len(ext)) + " (1)" + ext)
+    proc.finish(0)
+
+    assert task.status == "completed", task.error
+    assert Path(task.output_path) == expected
+    assert expected.read_bytes() == b"finished"
+    assert _persisted_row(db_path, tid)["filename"] == expected.name
+    if report == "stale_collision":
+        assert original.read_bytes() == b"existing"
+    _assert_no_work_dirs(tmp_path)
+
+
+def test_media_filename_reserves_extension_and_revalidates_truncated_stem(monkeypatch):
+    fit = output_paths.media_output_filename
+    assert fit("a" * 247 + ".  more", ".webm") == "a" * 247 + ".webm"
+    assert fit("CON" + " " * 247 + "x", ".webm") == "video.webm"
+    assert fit("LPT1", ".mp4") == "video.mp4"
+    assert fit("a" * 251, "." + "x" * 249) == "aaaaa." + "x" * 249
+    monkeypatch.setattr(output_paths, "_is_windows_runtime", lambda: True)
+    assert fit("😀" * 126, ".webm") == "😀" * 125 + ".webm"
+
+
+_RESERVED_STEMS = (
+    "COM¹", "COM²", "LPT³", "NUL .preview", "CONIN$", "CONOUT$", "com1  ", "lpt² ",
+)
+
+
+@pytest.mark.parametrize("stem", _RESERVED_STEMS)
+def test_public_and_media_filenames_reject_windows_devices(stem):
+    with pytest.raises(OutputPathError, match="reserved by Windows"):
+        validate_public_filename(stem + ".webm")
+    assert output_paths.media_output_filename(stem, ".webm") == "video.webm"
+
+
+def test_media_filename_truncation_can_expose_a_reserved_device():
+    stem = "COM¹" + " " * 247 + "more"
+    assert output_paths.media_output_filename(stem, ".webm") == "video.webm"
+
+
+@pytest.mark.skipif(not hasattr(ntpath, "isreserved"), reason="ntpath.isreserved requires Python 3.13")
+def test_public_device_name_check_matches_ntpath():
+    for stem in (*_RESERVED_STEMS, "COM0", "LPT10", "CONIN", "clip"):
+        name = stem + ".webm"
+        if ntpath.isreserved(name):
+            with pytest.raises(OutputPathError):
+                validate_public_filename(name)
+        else:
+            assert validate_public_filename(name) == name
+
+
+@pytest.mark.parametrize("suffix", [
+    ".PART", ".part-Frag3", ".ytdl", ".temp", ".aria2", ".webp", ".json", ".meta", ".META",
+    ".m-p4", ".longext", "", ".f137.mp4", ".temp.mp4", ".mp4.part", ".mp4.ytdl",
+])
+@pytest.mark.parametrize("has_video", [False, True])
+def test_media_page_never_publishes_reported_artifact(
+    media_binding_env, tmp_path, suffix, has_video
+):
+    queue, processes, db_path = media_binding_env[:3]
+    queue.settings.torrent_network_interface = ""
+    task = _media_task(media_binding_env, tmp_path, "yt-dlp", "https://archive.org/details/item")
+    queue._launch(task)
+    proc = processes.instances[-1]
+    private = _extractor_private_path(proc)
+    artifact = private.with_name(f"movie{suffix}")
+    artifact.write_bytes(b"artifact")
+    if has_video:
+        private.with_suffix(".ogv").write_bytes(b"finished")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{artifact}\n")
+    proc.finish(0)
+
+    assert (tmp_path / "movie.mp4").read_bytes() == b"pre-existing user file"
+    assert not (tmp_path / "movie (1).mp4").exists()
+    assert not (tmp_path / artifact.name).exists()
+    assert not (tmp_path / "movie.ogv").exists()
+    assert task.status == "error"
+    assert not task.output_path
+    assert _persisted_row(db_path, task.id)["status"] == task.status
+    _assert_no_work_dirs(tmp_path)
+
+
+@pytest.mark.parametrize("finished", [(), ("movie.ogv",), ("movie.ogv", "movie.webm")])
+def test_media_page_fallback_needs_one_finished_movie(media_binding_env, tmp_path, finished):
+    queue, processes, db_path = media_binding_env[:3]
+    queue.settings.torrent_network_interface = ""
+    task = _media_task(media_binding_env, tmp_path, "yt-dlp", "https://archive.org/details/item")
+    queue._launch(task)
+    proc = processes.instances[-1]
+    work = _extractor_private_path(proc).parent
+    for name in ("movie.temp.mp4", "movie.f137.mp4", "movie.ogv.part", "movie.webp", "movie.meta", "other.mp4"):
+        (work / name).write_bytes(b"scratch")
+    for name in finished:
+        (work / name).write_bytes(b"finished")
+    proc.finish(0)
+
+    assert not (tmp_path / "movie.meta").exists()
+    if len(finished) == 1:
+        assert task.status == "completed"
+        assert task.filename == "movie.ogv"
+        assert Path(task.output_path).read_bytes() == b"finished"
+    else:
+        assert task.status == "error"
+        assert not task.output_path
+        assert not (tmp_path / "movie.ogv").exists()
+        assert not (tmp_path / "movie.webm").exists()
+    assert _persisted_row(db_path, task.id)["status"] == task.status
+    _assert_no_work_dirs(tmp_path)
+
+
+@pytest.mark.parametrize(("url", "suffix", "published_suffix"), [
+    ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", ".webm", ".webm"),
+    ("https://archive.org/details/Popeye_forPresident", ".ogv", ".ogv"),
+    ("https://youtu.be/fake", ".mp4", ".mp4"),
+    ("https://youtu.be/fake", ".webm", ".mp4"),
+    ("https://youtu.be/fake", ".m-p4", ".mp4"),
+    ("https://youtu.be/fake", ".longext", ".mp4"),
+    ("https://youtu.be/fake", ".PART", ".mp4"),
+    ("https://youtu.be/fake", ".webp", ".mp4"),
+])
+def test_extractor_publishes_requested_stem_with_reported_media_suffix(
+    media_binding_env, tmp_path, url, suffix, published_suffix
+):
+    env = media_binding_env
+    queue, processes, db_path = env[:3]
+    queue.settings.torrent_network_interface = ""
+    task = _media_task(env, tmp_path, "yt-dlp", url)
+    queue._launch(task)
+    assert task.status == "active"
+    proc = processes.instances[-1]
+    proc.emit_output("[download] 42.5% of 10MiB\n")
+    assert task.completed_bytes == 425
+
+    private = _extractor_private_path(proc).with_suffix(suffix)
+    private.write_bytes(b"extractor output")
+    existing = tmp_path / f"movie{published_suffix}"
+    existing.write_bytes(b"original")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    proc.finish(0)
+
+    selected = tmp_path / f"movie (1){published_suffix}"
+    assert task.status == "completed"
+    assert task.filename == selected.name
+    assert task.output_path == str(selected)
+    assert selected.read_bytes() == b"extractor output"
+    assert existing.read_bytes() == b"original"
     assert _persisted_row(db_path, task.id)["filename"] == selected.name
     _assert_no_work_dirs(tmp_path)
 
@@ -9245,15 +9524,106 @@ def test_prepare_url_ytdlp_and_hls_requests_are_still_committable(queue_env, mon
     """prepare_url classifies the same backends add_url does; commit keeps the
     legacy backend selection (yt-dlp/HLS stay outside the dialog eligibility,
     but their queue path must not fork)."""
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
     queue, _rpc, _db = queue_env()
     for url, backend in (
         ("https://www.youtube.com/watch?v=fake", "yt-dlp"),
         ("https://example.com/live/stream.m3u8", "ffmpeg"),
+        ("https://youtu.be/stream.m3u8", "ffmpeg"),
     ):
         prepared = queue.prepare_url(url, filename="movie.mp4")
         assert prepared.backend == backend, url
         tid = queue.commit_prepared(prepared)
         assert queue.tasks[tid].backend == backend, url
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", "Earthworm_moving.mp4"),
+    ("https://commons.wikimedia.org/wiki/File:%E4%B8%96%E7%95%8C%3A%5C%3C%3E%22%7C%3F%2Ademo%2Ewebm",
+     "世界_demo.mp4"),
+    ("https://commons.wikimedia.org/wiki/File:%20%3A.webm", "video.mp4"),
+    ("https://archive.org/details/Popeye_forPresident", "Popeye_forPresident.mp4"),
+    ("https://www.archive.org/details/edition.2_final/video%20clip.ogv", "edition.2_final.mp4"),
+    ("https://archive.org/details/item.m3u8", "item.m3u8.mp4"),
+    ("https://archive.org/details/CON.extra", "video.mp4"),
+    ("https://archive.org/details/" + "x" * 252, "x" * 251 + ".mp4"),
+])
+def test_add_url_derives_safe_media_page_filename(queue_env, monkeypatch, url, expected):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    queue, _rpc, _db = queue_env()
+    task = queue.tasks[queue.add_url(url)]
+    assert task.backend == "yt-dlp"
+    assert task.filename == expected
+    assert validate_public_filename(task.filename) == expected
+
+
+@pytest.mark.parametrize("url", [
+    "https://commons.wikimedia.org/wiki/File:Example.ogv",
+    "https://archive.org/details/item",
+])
+@pytest.mark.parametrize(("auto_sort", "configured", "explicit", "folder"), [
+    (False, False, False, ""),
+    (True, False, False, "Videos"),
+    (False, True, False, "custom"),
+    (True, True, False, "custom"),
+    (True, True, True, "override"),
+])
+def test_media_page_destination_uses_prepared_category(
+    queue_env, tmp_path, monkeypatch, url, auto_sort, configured, explicit, folder
+):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    queue, _rpc, db_path = queue_env(auto_sort_by_category=auto_sort)
+    if configured:
+        queue.settings.category_dirs.Videos = str(tmp_path / "custom")
+    out_dir = str(tmp_path / "override") if explicit else None
+    prepared = queue.prepare_url(url, out_dir=out_dir)
+    expected = str(tmp_path / folder)
+    assert prepared.category == "Videos"
+    assert prepared.out_dir == expected
+    tid = queue.commit_prepared(prepared)
+    assert queue.tasks[tid].out_dir == expected
+    row = _persisted_row(db_path, tid)
+    assert row["category"] == "Videos"
+    assert row["out_dir"] == expected
+
+
+def test_youtube_and_hls_keep_url_based_destinations(queue_env, tmp_path, monkeypatch):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    queue, _rpc, _db = queue_env(auto_sort_by_category=True)
+    queue.settings.category_dirs.Videos = str(tmp_path / "custom")
+    youtube = queue.prepare_url("https://www.youtube.com/watch?v=fake")
+    hls = queue.prepare_url("https://example.com/live/stream.m3u8")
+    assert youtube.out_dir == str(tmp_path)
+    assert hls.out_dir == str(tmp_path / "custom")
+
+
+@pytest.mark.parametrize(("url", "requested", "expected"), [
+    ("https://www.youtube.com/watch?v=fake", None, "video.mp4"),
+    ("https://youtu.be/clip%20name.webm", None, "clip%20name.mp4"),
+    ("https://example.com/stream%20name.m3u8", None, "stream%20name.mp4"),
+    ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", "Custom%20Name.ogv", "Custom%20Name.mp4"),
+])
+def test_add_url_keeps_existing_video_filename_derivation(queue_env, monkeypatch, url, requested, expected):
+    monkeypatch.setattr("cove.extractor.resolve_ytdlp", lambda: "yt-dlp")
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    queue, _rpc, _db = queue_env()
+    task = queue.tasks[queue.add_url(url, filename=requested)]
+    assert task.filename == expected
+
+
+def test_archive_direct_download_still_uses_aria2(queue_env):
+    queue, _rpc, _db = queue_env()
+    tid = queue.add_url("https://archive.org/download/item/file.mp4")
+    assert queue.tasks[tid].backend == "aria2"
+
+
+@pytest.mark.parametrize("authority", ["archive.org:443", "archive.org.", "user@archive.org"])
+def test_archive_page_with_unlisted_authority_uses_aria2(queue_env, authority):
+    queue, _rpc, _db = queue_env()
+    tid = queue.add_url(f"https://{authority}/details/item")
+    assert queue.tasks[tid].backend == "aria2"
 
 
 # --- per-file selection ----------------------------------------------------

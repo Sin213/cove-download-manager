@@ -35,6 +35,8 @@ from .output_paths import (
     adopt_work_directory,
     cleanup_work_directory,
     create_work_directory,
+    media_output_filename,
+    media_requested_stem,
     precreate_sparse_output,
     publish_output,
     validate_engine_output,
@@ -115,6 +117,19 @@ def _engine_work_files(work: WorkDirectory) -> list[str]:
     except OSError:
         return []
     return names
+
+
+def _is_finished_media_file(path: str) -> bool:
+    # The fixed yt-dlp template leaves scratch files such as movie.temp.mp4
+    # and movie.f137.mp4 with a different stem from the finished download.
+    stem, suffix = os.path.splitext(os.path.basename(path))
+    return (
+        stem == "movie"
+        and re.fullmatch(r"\.[a-zA-Z0-9]{1,5}", suffix) is not None
+        and not _ENGINE_INTERMEDIATE_SUFFIX_RE.match(suffix)
+        and suffix.lower() not in _ENGINE_SIDECAR_SUFFIXES
+        and suffix.lower() != ".meta"  # yt-dlp's FFmpegMetadata scratch file
+    )
 
 
 def _engine_output_candidates(work: WorkDirectory) -> list[str]:
@@ -1374,10 +1389,11 @@ class QueueManager(QObject):
 
     # ---- public API ---------------------------------------------------
 
-    def _resolve_category_dir(self, url: str) -> str:
+    def _resolve_category_dir(self, url: str, *, category: str | None = None) -> str:
         from .config import categorize
         from pathlib import Path
-        category = categorize(url)
+        if category is None:
+            category = categorize(url)
         routed = getattr(self.settings.category_dirs, category, "") or ""
         if routed:
             return routed
@@ -1696,13 +1712,16 @@ class QueueManager(QObject):
         import posixpath
         from urllib.parse import unquote, urlparse
         from .config import categorize
-        from .extractor import is_extractor_url
+        from .extractor import _is_media_page_url, is_youtube_url
         from .hls import is_hls_url
+        media_page = _is_media_page_url(url)
         if gofile.is_delivery_url(url):
             backend = "aria2"
+        elif media_page:
+            backend = "yt-dlp"
         else:
             backend = "ffmpeg" if is_hls_url(url) else (
-                "yt-dlp" if is_extractor_url(url) else "aria2"
+                "yt-dlp" if is_youtube_url(url) else "aria2"
             )
         if backend in {"ffmpeg", "yt-dlp"}:
             import shutil
@@ -1717,12 +1736,22 @@ class QueueManager(QObject):
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()
             if requested_name:
-                stem = requested_name.rsplit(".", 1)[0]
-                filename = f"{stem}.mp4"
+                stem = (
+                    media_requested_stem(requested_name) if media_page
+                    else requested_name.rsplit(".", 1)[0]
+                )
+            elif media_page:
+                page = urlsplit(url)
+                if page.netloc.lower() == "commons.wikimedia.org":
+                    title = unquote(page.path.rsplit("/", 1)[-1])
+                    stem = re.sub(r"^File:", "", title, flags=re.IGNORECASE).rsplit(".", 1)[0]
+                else:
+                    stem = unquote(page.path.split("/", 3)[2])
+                stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]+', "_", stem).strip(" ._")
             else:
                 path_part = urlparse(url).path.rsplit("/", 1)[-1]
                 stem = path_part.rsplit(".", 1)[0] if "." in path_part else "video"
-                filename = f"{stem}.mp4"
+            filename = media_output_filename(stem, ".mp4") if media_page else f"{stem}.mp4"
             category = "Videos"
         else:
             category = categorize(url)
@@ -1738,7 +1767,7 @@ class QueueManager(QObject):
         if out_dir:
             dest_dir = out_dir
         else:
-            dest_dir = self._resolve_category_dir(url)
+            dest_dir = self._resolve_category_dir(url, category=category if media_page else None)
         return PreparedDownload(
             url=url,
             backend=backend,
@@ -2191,7 +2220,7 @@ class QueueManager(QObject):
             pass
 
     def _publish_extractor_output(
-        self, work: WorkDirectory, reported: str, requested: str
+        self, work: WorkDirectory, reported: str, requested: str, *, use_media_suffix: bool = False
     ):
         """Publish the run's finished file, tolerating a stale reported name.
 
@@ -2203,18 +2232,30 @@ class QueueManager(QObject):
         through the same validation as any reported path.
         """
         if reported:
+            public_name = requested
+            if use_media_suffix:
+                if not _is_finished_media_file(reported):
+                    raise OutputPathError("yt-dlp output is not the finished media file")
+                public_name = media_output_filename(
+                    media_requested_stem(requested), os.path.splitext(reported)[1]
+                )
             try:
-                return publish_output(work, reported, requested, return_identity=True)
+                return publish_output(work, reported, public_name, return_identity=True)
             except MissingEngineOutputError as missing:
                 rejection = missing
         else:
             rejection = OutputPathError("yt-dlp did not report a final output path")
         candidates = _engine_output_candidates(work)
+        if use_media_suffix:
+            candidates = [path for path in candidates if _is_finished_media_file(path)]
         if len(candidates) != 1:
             raise rejection
         published_suffix = os.path.splitext(candidates[0])[1]
-        fallback = os.path.splitext(requested)[0] + published_suffix
-        return publish_output(work, candidates[0], validate_public_filename(fallback), return_identity=True)
+        fallback = (
+            media_output_filename(media_requested_stem(requested), published_suffix) if use_media_suffix
+            else validate_public_filename(os.path.splitext(requested)[0] + published_suffix)
+        )
+        return publish_output(work, candidates[0], fallback, return_identity=True)
 
     def _debrid_credential_facts(self) -> dict:
         """Configured-or-not, as booleans. Never the credential itself."""
@@ -5072,9 +5113,9 @@ class QueueManager(QObject):
                 "Only HTTP and HTTPS addresses can be downloaded through a specific network interface. "
                 'Select "Any interface" under Settings → BitTorrent, or use another source.',
             )
-        from .extractor import is_extractor_url
+        from .extractor import is_youtube_url
 
-        if t.backend == "yt-dlp" and not is_extractor_url(t.url):
+        if t.backend == "yt-dlp" and not is_youtube_url(t.url):
             refuse("media_url_unsupported", _MEDIA_URL_UNSUPPORTED_MESSAGE)
         if not netiface.interface_exists(name):
             refuse(
@@ -5254,6 +5295,7 @@ class QueueManager(QObject):
             self._fail_task(t.id, str(exc))
             return
         from .extractor import (
+            _is_media_page_url,
             parse_ytdlp_final_path,
             parse_ytdlp_progress,
             resolve_ytdlp,
@@ -5277,6 +5319,7 @@ class QueueManager(QObject):
                 )
                 return
 
+        use_media_suffix = _is_media_page_url(t.url)
         requested = t.filename or "video.mp4"
         try:
             requested = validate_public_filename(requested)
@@ -5386,7 +5429,9 @@ class QueueManager(QObject):
                            task_id=t.id, engine="yt-dlp",
                            reported=bool(reported))
                 try:
-                    published, identity = self._publish_extractor_output(work, reported, requested)
+                    published, identity = self._publish_extractor_output(
+                        work, reported, requested, use_media_suffix=use_media_suffix
+                    )
                 except (OSError, OutputPathError) as exc:
                     self._diag_engine_work_shape(t, work, reported)
                     self._diag_engine_output_rejected(t, reported, work, exc)

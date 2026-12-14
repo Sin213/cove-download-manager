@@ -3,6 +3,7 @@ import pytest
 from cove.extractor import (
     FINAL_PATH_MARKER,
     is_extractor_url,
+    is_youtube_url,
     parse_ytdlp_final_path,
     parse_ytdlp_progress,
     ytdlp_command,
@@ -10,11 +11,102 @@ from cove.extractor import (
 
 
 def test_recognizes_supported_youtube_pages():
+    assert is_youtube_url("https://www.youtube.com/watch?v=BMcJirSZACw")
     assert is_extractor_url("https://www.youtube.com/watch?v=BMcJirSZACw")
     assert is_extractor_url("https://youtu.be/BMcJirSZACw")
     assert is_extractor_url("https://www.youtube.com/shorts/BMcJirSZACw")
     assert not is_extractor_url("https://www.youtube.com/")
     assert not is_extractor_url("https://example.com/watch?v=BMcJirSZACw")
+
+
+@pytest.mark.parametrize("url", [
+    "https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm",
+    "http://COMMONS.WIKIMEDIA.ORG/wiki/File:Earthworm%20moving.webm",
+    "https://commons.wikimedia.org/wiki/File:世界.webm",
+    "https://archive.org/details/Popeye_forPresident",
+    "https://www.archive.org/details/Popeye_forPresident/popeye.ogv?x=1#play",
+    "https://WWW.ARCHIVE.ORG/details/A0._-valid/vid%C3%A9o.ogv",
+])
+def test_recognizes_allowlisted_media_pages(url):
+    assert is_extractor_url(url)
+    assert not is_youtube_url(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://commons.wikimedia.org/wiki/File:",
+    "https://commons.wikimedia.org/wiki/Earthworm",
+    "https://upload.wikimedia.org/wiki/File:Earthworm_moving.webm",
+    "https://commons.wi\u212aimedia.org/wiki/File:Earthworm_moving.webm",
+    "https://commons.wíkimedia.org/wiki/File:Earthworm_moving.webm",
+    "https://commons.ｗikimedia.org/wiki/File:Earthworm_moving.webm",
+    "https://commons.xn--wkimedia-c2a.org/wiki/File:Earthworm_moving.webm",
+    "https://commons.wikimedia.org.evil.com/wiki/File:Earthworm_moving.webm",
+    "https://commons.wikimedia.org:443/wiki/File:Earthworm_moving.webm",
+    "https://commons.wikimedia.org./wiki/File:Earthworm_moving.webm",
+    "https://commons.wikimedia.org/wiki/File:title%2fpart.webm",
+    "https://commons.wikimedia.org/wiki/File:title%00.webm",
+    "https://commons.wikimedia.org/wiki/File:title%7f.webm",
+    "https://commons.wikimedia.org/wiki/File:ti\ttle.webm",
+    "https://commons.wikimedia.org/wiki/File:%E4%B8%96%E7%95%8C%3A%2F%5C%3C%3E%22%7C%3F%2A%01%7Fdemo%2Ewebm",
+    "https://archive.org/details/",
+    "https://archive.org/details/item/file/extra",
+    "https://www.archive.org/details/edition.2%3Afinal/video.ogv",
+    "https://archive.org/download/item/file.mp4",
+    "https://evilarchive.org/details/item",
+    "https://ａｒｃｈｉｖｅ.org/details/item",
+    "https://archive.org.evil.com/details/item",
+    "https://archive.org:443/details/item",
+    "https://www.archive.org./details/item",
+    "https://archive.org@evil.com/details/item",
+    "https://user:pass@archive.org/details/item",
+    "https://@commons.wikimedia.org/wiki/File:Earthworm_moving.webm",
+    "ftp://archive.org/details/item",
+    "//archive.org/details/item",
+])
+def test_rejects_other_media_urls(url):
+    assert not is_extractor_url(url)
+    cmd = ytdlp_command(url, "movie.%(ext)s", executable="yt-dlp")
+    assert "--use-extractors" not in cmd
+    assert cmd[-1] == url
+
+
+@pytest.mark.parametrize("item_id", [
+    ".", "..", "%2e%2e", "item%2fother", "item%5cother", "item%3fquery",
+    "item%23fragment", "%69tem", "_item",
+])
+def test_rejects_invalid_archive_ids(item_id):
+    assert not is_extractor_url(f"https://archive.org/details/{item_id}")
+
+
+@pytest.mark.parametrize("filename", [
+    ".", "..", "%2e%2e", "part%2ffile.ogv", "part%5cfile.ogv", "part\\file.ogv",
+    "file%0a.ogv", "file%C2%85.ogv",
+])
+def test_rejects_invalid_archive_file_segments(filename):
+    assert not is_extractor_url(f"https://archive.org/details/item/{filename}")
+
+
+@pytest.mark.parametrize(("url", "engine_url"), [
+    ("https://COMMONS.WIKIMEDIA.ORG/wiki/File:Earthworm_moving.webm",
+     "https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm"),
+    ("https://archive.org/details/Popeye_forPresident?x=1#play",
+     "https://archive.org/details/Popeye_forPresident?x=1"),
+])
+def test_media_page_command_restricts_extractors_and_drops_cookies(url, engine_url):
+    output = "/tmp/Title.%(ext)s"
+    cmd = ytdlp_command(url, output, executable="yt-dlp", cookies="session=abc")
+    youtube = ytdlp_command("https://youtu.be/id", output, executable="yt-dlp")
+    assert "--playlist-items" not in youtube
+    assert cmd == [
+        "yt-dlp", "--ignore-config", "--no-plugin-dirs", "--use-extractors",
+        "archive.org,wikimedia.org,end", "--playlist-items", "1", *youtube[1:-1], engine_url,
+    ]
+    assert "--add-header" not in cmd
+
+    bound = {"executable": "yt-dlp", "source_address": "127.0.0.2"}
+    bound_youtube = ytdlp_command("https://youtu.be/id", output, **bound)
+    assert "--playlist-items" not in bound_youtube
+    assert ytdlp_command(url, output, **bound) == [*bound_youtube[:-1], url]
 
 
 def test_command_uses_mp4_output_template():
@@ -104,8 +196,10 @@ def test_building_command_does_not_mutate_the_cookie_value():
 
 
 def test_non_youtube_extractor_url_keeps_cookie_header():
+    url = "https://example.com/video/page"
+    assert not is_extractor_url(url)
     command = ytdlp_command(
-        "https://example.com/video/page",
+        url,
         "/tmp/Title.%(ext)s",
         executable="yt-dlp",
         cookies="session=abc",

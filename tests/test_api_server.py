@@ -383,6 +383,8 @@ def test_qt_bridge_executes_add_on_queue_owning_thread():
     [
         "https://cdn.example.com/stream/master.m3u8",
         "https://www.youtube.com/watch?v=abc123",
+        "https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm",
+        "https://archive.org/details/Popeye_forPresident",
     ],
 )
 @pytest.mark.parametrize(

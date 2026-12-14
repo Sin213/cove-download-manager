@@ -15,9 +15,9 @@ from ctypes import wintypes
 
 _FILENAME_RESERVED_CHARS = '/\\:<>"|?*'
 _WINDOWS_RESERVED_NAMES = frozenset(
-    ("CON", "PRN", "AUX", "NUL")
-    + tuple(f"COM{i}" for i in range(1, 10))
-    + tuple(f"LPT{i}" for i in range(1, 10))
+    ("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$")
+    + tuple(f"COM{c}" for c in "123456789\xb9\xb2\xb3")
+    + tuple(f"LPT{c}" for c in "123456789\xb9\xb2\xb3")
 )
 
 
@@ -817,9 +817,37 @@ def validate_public_filename(filename: str | os.PathLike[str]) -> str:
         raise OutputPathError(f"Public filename contains a control character: {value!r}")
     if value.endswith((" ", ".")):
         raise OutputPathError(f"Public filename has a trailing space or period: {value!r}")
-    if value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+    if value.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
         raise OutputPathError(f"Public filename is reserved by Windows: {value!r}")
     return value
+
+
+def media_requested_stem(basename: str) -> str:
+    """Keep leading dots at intake and when replacing the provisional suffix."""
+    stem = os.path.splitext(basename)[0]
+    # With only dots before the suffix, splitext would treat it as part of
+    # the stem on the next pass (e.g. "....mp4").
+    return stem if stem.strip(" .") else "video"
+
+
+def media_output_filename(stem: str, extension: str) -> str:
+    """Reserve space for the actual extension before fitting a video title."""
+    try:
+        available = 255 - _filename_component_length(extension)
+    except UnicodeError as exc:
+        raise OutputPathError("Invalid media extension encoding") from exc
+    if available <= 0:
+        raise OutputPathError("Media extension leaves no room for a filename")
+    try:
+        fitted = _truncate_filename_component(stem, available)
+        if fitted != stem:
+            fitted = fitted.rstrip(" .")
+        if fitted:
+            return validate_public_filename(fitted + extension)
+    except (UnicodeError, OutputPathError):
+        # A title can be reserved on Windows, including after truncation.
+        pass
+    return validate_public_filename("video"[:available] + extension)
 
 
 _WINDOWS_FSCTL_SET_SPARSE = 0x900C4
