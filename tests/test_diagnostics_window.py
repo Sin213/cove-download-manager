@@ -388,6 +388,7 @@ class _Host(QMainWindow):
     def __init__(self):
         super().__init__()
         self._add_download = lambda: None
+        self._download_video = lambda: None
         self._add_from_clipboard = lambda: None
         self._open_downloads_folder = lambda: None
         self._open_settings = lambda: None

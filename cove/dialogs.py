@@ -53,6 +53,7 @@ from .config import (
     Settings,
 )
 from .debrid import DebridError
+from .extractor import is_single_http_url
 from .indexer_editor import IndexerEditorDialog
 from .netiface import ANY_INTERFACE, ANY_INTERFACE_LABEL, list_interfaces
 from .output_paths import OutputPathError, validate_public_filename
@@ -290,6 +291,30 @@ def torrent_file_problem(path) -> str:
     except OSError:
         return "That .torrent file could not be opened."
     return ""
+
+
+class AddVideoDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Download video")
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(14)
+        _title_block(layout, "Download video", "Paste one video page URL.")
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://...")
+        layout.addWidget(self.url)
+        layout.addWidget(_make_buttons(self, ok_text="Download"))
+
+    def get_url(self) -> str:
+        return self.url.text().strip()
+
+    def accept(self) -> None:
+        if not is_single_http_url(self.get_url()):
+            QMessageBox.warning(self, "Download video", "Enter one HTTP or HTTPS URL.")
+            return
+        super().accept()
 
 
 class AddDownloadDialog(QDialog):

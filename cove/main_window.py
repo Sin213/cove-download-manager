@@ -68,6 +68,7 @@ from .clipboard import extract_urls
 from .config import Settings
 from .dialogs import (
     AddDownloadDialog,
+    AddVideoDialog,
     CachedTorrentCheckDialog,
     ClipboardBatchDialog,
     DownloadFileInfoDialog,
@@ -86,6 +87,7 @@ from .queue import (
     P2P_ALLOW,
     P2P_NEEDS_CONSENT,
     PHASE_METADATA,
+    SOURCE_VIDEO,
     TORRENT_PREFLIGHT_FAILED,
     DownloadTask,
     PreparedDownload,
@@ -1315,6 +1317,10 @@ class MainWindow(QMainWindow):
         self.add_btn.clicked.connect(self._add_download)
         row.addWidget(self.add_btn)
 
+        self.video_btn = QPushButton("Download video")
+        self.video_btn.clicked.connect(self._download_video)
+        row.addWidget(self.video_btn)
+
         self.clip_btn = QPushButton("Add from clipboard")
         self.clip_btn.clicked.connect(self._add_from_clipboard)
         row.addWidget(self.clip_btn)
@@ -1361,7 +1367,8 @@ class MainWindow(QMainWindow):
 
     # ---- duplicate-aware adding -----------------------------------------
     #
-    # Every user-initiated add funnels through `add_urls_checked` (or, for
+    # Video checks its single candidate directly. Other manual adds go
+    # through `add_urls_checked` (or, for
     # a `.torrent`, through the queue's `duplicate_check` callback, since
     # the info hash only exists after the file has been parsed). Automated
     # paths - the local API, native messaging, queue restore, retry/resume,
@@ -2317,6 +2324,17 @@ class MainWindow(QMainWindow):
 
     # ---- actions --------------------------------------------------------
 
+    def _download_video(self) -> None:
+        dlg = AddVideoDialog(self)
+        if dlg.exec() != AddVideoDialog.Accepted:
+            return
+        url = dlg.get_url()
+        cand = dedup.Candidate(url, source_type=SOURCE_VIDEO)
+        match = self.queue.find_duplicate(url, source_type=SOURCE_VIDEO)
+        if match and not self._confirm_duplicate(match, dedup.safe_label(cand)):
+            return
+        self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO)
+
     def _add_download(self) -> None:
         dlg = AddDownloadDialog(self.settings, self)
         if dlg.exec() != AddDownloadDialog.Accepted:
@@ -2720,6 +2738,9 @@ class MainWindow(QMainWindow):
             return
         name = task.filename or task.url
         if task.status == "error" and self.settings.notify_on_error:
+            if task.source_type == SOURCE_VIDEO:
+                # A page can supply a title containing its own signed address.
+                name = "Video"
             self._tray.showMessage(
                 "Download failed",
                 f"{name}\n{task.error or 'Unknown error'}",

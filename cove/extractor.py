@@ -1,10 +1,12 @@
 """Page-based video extraction handled by yt-dlp."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
@@ -17,6 +19,19 @@ _CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _PROGRESS = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 _SPEED = re.compile(r"\bat\s+(\d+(?:\.\d+)?)\s*([KMG]iB)/s", re.IGNORECASE)
 FINAL_PATH_MARKER = "__COVE_FINAL_FILE__:"
+TITLE_MARKER = "__COVE_TITLE__:"
+
+
+def is_single_http_url(url: str) -> bool:
+    """Validate one address without trying to identify a video provider."""
+    if _CONTROL_CHAR.search(url) or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # urlsplit validates the port only when it is read.
+        return parts.scheme in {"http", "https"} and bool(parts.hostname)
+    except ValueError:
+        return False
 
 
 def is_youtube_url(url: str) -> bool:
@@ -116,6 +131,7 @@ def ytdlp_command(
     cookies: str = "",
     referrer: str = "",
     user_agent: str = "",
+    print_title: bool = False,
 ) -> list[str]:
     cmd = [executable or resolve_ytdlp() or "yt-dlp"]
     if source_address:
@@ -138,6 +154,10 @@ def ytdlp_command(
         # reject a fragment pasted with the page URL.
         parsed = urlsplit(url)
         url = parsed._replace(netloc=parsed.netloc.lower(), fragment="").geturl()
+    elif print_title:
+        cmd += ["--ignore-config", "--no-plugin-dirs", "--playlist-items", "1"]
+    if print_title:
+        cmd += ["--print", f"before_dl:{TITLE_MARKER}%(title)j"]
     cmd += [
         "--newline",
         "--no-playlist",
@@ -167,6 +187,22 @@ def ytdlp_command(
         cmd += ["--user-agent", user_agent]
     cmd += ["-o", output_template, url]
     return cmd
+
+
+def parse_ytdlp_title(line: str) -> str | None:
+    if not line.startswith(TITLE_MARKER):
+        return None
+    try:
+        value = json.loads(line[len(TITLE_MARKER):])
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def video_title_stem(title: str) -> str:
+    clean = "".join(c for c in title if unicodedata.category(c) not in {"Cc", "Cf", "Cs"})
+    clean = re.sub(r'[<>:"/\\|?*]+', "_", clean)
+    return " ".join(clean.split()).strip(" .") or "video"
 
 
 def parse_ytdlp_final_path(line: str) -> str | None:

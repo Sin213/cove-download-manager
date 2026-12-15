@@ -119,6 +119,28 @@ def _engine_work_files(work: WorkDirectory) -> list[str]:
     return names
 
 
+_VIDEO_SUFFIXES = frozenset(
+    ".mp4 .m4v .mov .webm .mkv .avi .flv .ts .mpeg .mpg .wmv .ogv .3gp .3g2 .asf "
+    ".f4v .mts .m2ts .mxf .rm .vob .divx .mp3 .m4a .aac .ogg .opus .wav .flac "
+    ".weba .wma .aiff .ac3 .amr .mka".split()
+)
+
+
+class _UnplayableVideoError(OutputPathError):
+    pass
+
+
+def _video_error_facts(exc: BaseException) -> dict:
+    """Keep numeric OS codes across wrappers without formatting any exception."""
+    facts = {"error_type": type(exc).__name__}
+    for error in diagnostics._exception_chain(exc, limit=5):
+        for key in ("errno", "winerror", "winerror_code"):
+            value = getattr(error, key, None)
+            if type(value) is int:
+                facts.setdefault("winerror" if key == "winerror_code" else key, value)
+    return facts
+
+
 def _is_finished_media_file(path: str) -> bool:
     # The fixed yt-dlp template leaves scratch files such as movie.temp.mp4
     # and movie.f137.mp4 with a different stem from the finished download.
@@ -156,12 +178,13 @@ def _engine_output_candidates(work: WorkDirectory) -> list[str]:
 
 # Approved `source_type` values (see the v6 migration in cove/db.py).
 SOURCE_PLAIN = ""
+SOURCE_VIDEO = "video"
 SOURCE_TORRENT = "torrent"
 SOURCE_TORRENT_FILE = "torrent_file"
 SOURCE_DEBRID_FILE = "debrid_file"
 SOURCE_GOFILE_FILE = "gofile_file"
 SOURCE_GOFILE_BROWSER = "gofile_browser"
-SOURCE_TYPES = (SOURCE_PLAIN, SOURCE_TORRENT, SOURCE_TORRENT_FILE, SOURCE_DEBRID_FILE,
+SOURCE_TYPES = (SOURCE_PLAIN, SOURCE_VIDEO, SOURCE_TORRENT, SOURCE_TORRENT_FILE, SOURCE_DEBRID_FILE,
                 SOURCE_GOFILE_FILE, SOURCE_GOFILE_BROWSER)
 
 
@@ -1675,9 +1698,15 @@ class QueueManager(QObject):
         except TorrentError as exc:
             self.error.emit(str(exc))
             return None
-        if not URL_RE.match(url):
+        video = source_type == SOURCE_VIDEO
+        if video:
+            from .extractor import is_single_http_url
+            if not is_single_http_url(url):
+                self.error.emit("Enter one HTTP or HTTPS URL.")
+                return None
+        elif not URL_RE.match(url):
             return None
-        if torrent.is_magnet(url):
+        elif torrent.is_magnet(url):
             # A magnet is torrent work whatever the settings say. aria2
             # accepts one through addUri and answers with the *metadata*
             # download, which reports itself complete at 100% under a
@@ -1714,8 +1743,10 @@ class QueueManager(QObject):
         from .config import categorize
         from .extractor import _is_media_page_url, is_youtube_url
         from .hls import is_hls_url
-        media_page = _is_media_page_url(url)
-        if gofile.is_delivery_url(url):
+        media_page = not video and _is_media_page_url(url)
+        if video:
+            backend = "yt-dlp"
+        elif gofile.is_delivery_url(url):
             backend = "aria2"
         elif media_page:
             backend = "yt-dlp"
@@ -1735,7 +1766,9 @@ class QueueManager(QObject):
                 return None
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()
-            if requested_name:
+            if video:
+                stem = "video"
+            elif requested_name:
                 stem = (
                     media_requested_stem(requested_name) if media_page
                     else requested_name.rsplit(".", 1)[0]
@@ -1767,7 +1800,7 @@ class QueueManager(QObject):
         if out_dir:
             dest_dir = out_dir
         else:
-            dest_dir = self._resolve_category_dir(url, category=category if media_page else None)
+            dest_dir = self._resolve_category_dir(url, category=category if video or media_page else None)
         return PreparedDownload(
             url=url,
             backend=backend,
@@ -2172,6 +2205,17 @@ class QueueManager(QObject):
                     is_file = os.path.isfile(reported_text) if exists else None
                 except OSError:
                     exists = is_file = None
+            if t.source_type == SOURCE_VIDEO:
+                # Publication exceptions can include the title in the destination path.
+                self._diag(
+                    "extractor.publish", "engine_output_rejected", "ERROR",
+                    task_id=t.id, engine="yt-dlp", stage="validate_engine_output",
+                    **_video_error_facts(exc),
+                    absolute=facts["absolute"], depth=facts["depth"],
+                    same_drive=facts["same_drive"], within_expected_root=facts["within_expected_root"],
+                    exists=exists, is_file=is_file,
+                )
+                return
             self._diag(
                 "extractor.publish", "engine_output_rejected", "ERROR",
                 task_id=t.id, exc=exc,
@@ -2212,7 +2256,9 @@ class QueueManager(QObject):
                 task_id=t.id, engine="yt-dlp",
                 entries=len(names),
                 candidates=len(candidates),
-                exts=sorted({os.path.splitext(name)[1].lower() for name in names}),
+                exts=[] if t.source_type == SOURCE_VIDEO else sorted(
+                    {os.path.splitext(name)[1].lower() for name in names}
+                ),
                 reported_exists=reported_exists,
                 single_candidate=len(candidates) == 1,
             )
@@ -2220,7 +2266,8 @@ class QueueManager(QObject):
             pass
 
     def _publish_extractor_output(
-        self, work: WorkDirectory, reported: str, requested: str, *, use_media_suffix: bool = False
+        self, work: WorkDirectory, reported: str, requested: str, *,
+        use_media_suffix: bool = False, video: bool = False,
     ):
         """Publish the run's finished file, tolerating a stale reported name.
 
@@ -2231,14 +2278,16 @@ class QueueManager(QObject):
         and emptiness both still fail closed, and the fallback candidate goes
         through the same validation as any reported path.
         """
+        def media_name(path: str) -> str:
+            suffix = os.path.splitext(path)[1]
+            if video and suffix.lower() not in _VIDEO_SUFFIXES:
+                raise _UnplayableVideoError("Unsupported media suffix")
+            if not _is_finished_media_file(path):
+                raise OutputPathError("yt-dlp output is not the finished media file")
+            return media_output_filename(media_requested_stem(requested), suffix)
+
         if reported:
-            public_name = requested
-            if use_media_suffix:
-                if not _is_finished_media_file(reported):
-                    raise OutputPathError("yt-dlp output is not the finished media file")
-                public_name = media_output_filename(
-                    media_requested_stem(requested), os.path.splitext(reported)[1]
-                )
+            public_name = media_name(reported) if use_media_suffix else requested
             try:
                 return publish_output(work, reported, public_name, return_identity=True)
             except MissingEngineOutputError as missing:
@@ -2248,11 +2297,13 @@ class QueueManager(QObject):
         candidates = _engine_output_candidates(work)
         if use_media_suffix:
             candidates = [path for path in candidates if _is_finished_media_file(path)]
+        if video and not candidates:
+            raise _UnplayableVideoError("No finished media file")
         if len(candidates) != 1:
             raise rejection
         published_suffix = os.path.splitext(candidates[0])[1]
         fallback = (
-            media_output_filename(media_requested_stem(requested), published_suffix) if use_media_suffix
+            media_name(candidates[0]) if use_media_suffix
             else validate_public_filename(os.path.splitext(requested)[0] + published_suffix)
         )
         return publish_output(work, candidates[0], fallback, return_identity=True)
@@ -3667,13 +3718,18 @@ class QueueManager(QObject):
         self._maybe_start_next()
 
     def _cleanup_engine_work(
-        self, work: WorkDirectory | None, task_id: int | None = None
+        self, work: WorkDirectory | None, task_id: int | None = None, *, video: bool = False
     ) -> None:
         if work is None:
             return
         try:
             cleanup_work_directory(work)
         except (OSError, OutputPathError) as exc:
+            if video:
+                self._diag("extractor.publish", "work_cleanup", "WARNING",
+                           task_id=task_id, result="failure", **_video_error_facts(exc))
+                self.error.emit("Could not clean private output directory.")
+                return
             self._diag("extractor.publish", "work_cleanup", "WARNING",
                        task_id=task_id, result="failure", exc=exc)
             self.error.emit(f"Could not clean private output directory: {exc}")
@@ -3686,6 +3742,8 @@ class QueueManager(QObject):
         proc: QProcess | tuple[QProcess | None, ...] | None,
         work: WorkDirectory | None,
         on_stopped=None,
+        *,
+        video: bool = False,
     ) -> None:
         completed = False
         processes = proc if isinstance(proc, tuple) else (proc,)
@@ -3699,7 +3757,10 @@ class QueueManager(QObject):
             if completed:
                 return
             completed = True
-            self._cleanup_engine_work(work)
+            if video:
+                self._cleanup_engine_work(work, video=True)
+            else:
+                self._cleanup_engine_work(work)
             if on_stopped is not None:
                 on_stopped()
 
@@ -3758,7 +3819,9 @@ class QueueManager(QObject):
                 self._extractor_pause_pending.pop(tid, None)
             self._maybe_start_next()
 
-        self._stop_engine_process((proc, pending_proc), work, _retired)
+        task = self.tasks.get(tid)
+        self._stop_engine_process((proc, pending_proc), work, _retired,
+                                  video=task is not None and task.source_type == SOURCE_VIDEO)
 
     def pause(self, tid: int) -> None:
         t = self.tasks.get(tid)
@@ -3795,7 +3858,7 @@ class QueueManager(QObject):
         if proc is not None or work is not None:
             # ffmpeg can't be suspended: pause kills the process and resume
             # relaunches from scratch.
-            self._stop_engine_process(proc, work)
+            self._stop_engine_process(proc, work, video=t.source_type == SOURCE_VIDEO)
             self._mark_paused(tid)
             return
         if t.status == "active" and not t.gid and t.backend == "aria2":
@@ -5298,7 +5361,9 @@ class QueueManager(QObject):
             _is_media_page_url,
             parse_ytdlp_final_path,
             parse_ytdlp_progress,
+            parse_ytdlp_title,
             resolve_ytdlp,
+            video_title_stem,
             ytdlp_command,
             ytdlp_request_handlers,
         )
@@ -5319,7 +5384,10 @@ class QueueManager(QObject):
                 )
                 return
 
-        use_media_suffix = _is_media_page_url(t.url)
+        video = t.source_type == SOURCE_VIDEO
+        use_media_suffix = video or _is_media_page_url(t.url)
+        if video:
+            t.filename = "video.mp4"
         requested = t.filename or "video.mp4"
         try:
             requested = validate_public_filename(requested)
@@ -5369,7 +5437,8 @@ class QueueManager(QObject):
             os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s"),
             executable=executable,
             source_address=source_address,
-            cookies=t.cookies,
+            print_title=video,
+            cookies="" if video else t.cookies,
             referrer=t.referrer,
             user_agent=t.user_agent,
         )
@@ -5382,12 +5451,29 @@ class QueueManager(QObject):
         self._extractor_work[t.id] = run_work
         self._extractor_final_path[t.id] = ""
         self._extractor_line_buffer[t.id] = ""
+        title_seen = False
+        unsupported_seen = False
+
+        def consume_title(line):
+            nonlocal title_seen
+            if video and not title_seen:
+                title = parse_ytdlp_title(line)
+                if title is not None:
+                    title_seen = True
+                    t.filename = media_output_filename(video_title_stem(title), ".mp4")
+                    self.task_changed.emit(t.id)
+                    return True
+            return False
 
         def on_read():
+            nonlocal unsupported_seen
             if self._extractor_procs.get(t.id) is not proc:
                 return
             data = proc.readAllStandardOutput().data().decode("utf-8", errors="replace")
-            self._extractor_output[t.id] = (self._extractor_output.get(t.id, "") + data)[-12000:]
+            output = self._extractor_output.get(t.id, "") + data
+            if video and not unsupported_seen:
+                unsupported_seen = "Unsupported URL" in output
+            self._extractor_output[t.id] = output[-12000:]
             pending = self._extractor_line_buffer.get(t.id, "") + data
             lines = pending.splitlines(keepends=True)
             if lines and not lines[-1].endswith(("\n", "\r")):
@@ -5396,6 +5482,8 @@ class QueueManager(QObject):
                 self._extractor_line_buffer[t.id] = ""
             for raw_line in lines:
                 line = raw_line.rstrip("\r\n")
+                if consume_title(line):
+                    continue
                 final_path = parse_ytdlp_final_path(line)
                 if final_path:
                     self._extractor_final_path[t.id] = final_path
@@ -5418,11 +5506,11 @@ class QueueManager(QObject):
             output = self._extractor_output.pop(t.id, "")
             reported = self._extractor_final_path.pop(t.id, "")
             pending = self._extractor_line_buffer.pop(t.id, "")
-            if not reported and pending:
+            if pending and not consume_title(pending) and not reported:
                 reported = parse_ytdlp_final_path(pending.rstrip("\r\n")) or ""
             work = self._extractor_work.pop(t.id, None) or run_work
             if t.id not in self.tasks:
-                self._cleanup_engine_work(work)
+                self._cleanup_engine_work(work, video=video)
                 return
             if exit_code == 0:
                 self._diag("extractor.publish", "publish_begin", "INFO",
@@ -5430,14 +5518,21 @@ class QueueManager(QObject):
                            reported=bool(reported))
                 try:
                     published, identity = self._publish_extractor_output(
-                        work, reported, requested, use_media_suffix=use_media_suffix
+                        work, reported, t.filename if video else requested,
+                        use_media_suffix=use_media_suffix, video=video,
                     )
                 except (OSError, OutputPathError) as exc:
                     self._diag_engine_work_shape(t, work, reported)
                     self._diag_engine_output_rejected(t, reported, work, exc)
-                    self._cleanup_engine_work(work, task_id=t.id)
+                    if not video:
+                        self._cleanup_engine_work(work, task_id=t.id)
                     t.status = "error"
-                    t.error = f"Could not publish extractor output: {exc}"
+                    if isinstance(exc, _UnplayableVideoError):
+                        t.error = "The address did not give a playable video file."
+                    elif video:
+                        t.error = "Could not publish the downloaded video."
+                    else:
+                        t.error = f"Could not publish extractor output: {exc}"
                     t.finished_at = time.time()
                     self._diag_task_failed(t, "extractor_publish_failed")
                 else:
@@ -5454,10 +5549,15 @@ class QueueManager(QObject):
                                ext=os.path.splitext(published.name)[1].lower() or None)
                     self._diag("queue", "task_completed", "INFO", task_id=t.id,
                                backend=t.backend)
+                if video and t.status == "error":
+                    # A cleanup failure must not inherit the publication error as its context.
+                    self._cleanup_engine_work(work, task_id=t.id, video=True)
             else:
-                self._cleanup_engine_work(work)
+                self._cleanup_engine_work(work, video=video)
                 t.status = "error"
-                last_lines = "\n".join(output.splitlines()[-5:])
+                unsupported = unsupported_seen if video else "Unsupported URL" in output
+                if video:
+                    self._diag_task_failed(t, "video_unsupported" if unsupported else "video_failed")
                 if source_address and exit_code == 101:
                     t.error = (
                         "Live streams are not supported through a specific network interface. "
@@ -5469,13 +5569,20 @@ class QueueManager(QObject):
                         'Update yt-dlp or select "Any interface" under Settings → BitTorrent.'
                     )
                 else:
-                    t.error = last_lines or f"yt-dlp exited with code {exit_code}"
+                    if video:
+                        t.error = (
+                            "No downloadable video was found at this address." if unsupported else
+                            f"The video could not be downloaded (yt-dlp exit code {exit_code}). "
+                            "The site may require sign-in or block downloads."
+                        )
+                    else:
+                        t.error = "\n".join(output.splitlines()[-5:]) or f"yt-dlp exited with code {exit_code}"
                     if source_address and "Requested format is not available" in output:
                         t.error += (
                             "\nOnly direct HTTP formats are available through a specific network interface. "
                             'Select "Any interface" under Settings → BitTorrent, or use another source.'
                         )
-                    if source_address and "Unsupported URL" in output:
+                    if source_address and unsupported:
                         t.error += "\n" + _MEDIA_URL_UNSUPPORTED_MESSAGE
                 t.finished_at = time.time()
             self._persist(t)
@@ -5498,7 +5605,7 @@ class QueueManager(QObject):
             self._extractor_final_path.pop(t.id, None)
             self._extractor_line_buffer.pop(t.id, None)
             work = self._extractor_work.pop(t.id, None) or run_work
-            self._cleanup_engine_work(work)
+            self._cleanup_engine_work(work, video=video)
             if t.id not in self.tasks:
                 return
             t.status = "error"
