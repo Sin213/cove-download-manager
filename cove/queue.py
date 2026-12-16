@@ -592,6 +592,7 @@ MAGNET_WORKSPACE_PREFIX = "cove-magnet-metadata-"
 # fetching. Deliberately not a database status: it lasts seconds and a
 # restart re-derives it.
 PHASE_METADATA = "metadata"
+PHASE_MERGING = "merging"
 
 # How often aria2 is asked for the state of every running transfer, in
 # seconds. Also the horizon DownloadTask extrapolates over: the two have to
@@ -1698,8 +1699,8 @@ class QueueManager(QObject):
         except TorrentError as exc:
             self.error.emit(str(exc))
             return None
-        video = source_type == SOURCE_VIDEO
-        if video:
+        dedicated_video = source_type == SOURCE_VIDEO
+        if dedicated_video:
             from .extractor import is_single_http_url
             if not is_single_http_url(url):
                 self.error.emit("Enter one HTTP or HTTPS URL.")
@@ -1743,8 +1744,8 @@ class QueueManager(QObject):
         from .config import categorize
         from .extractor import _is_media_page_url, is_youtube_url
         from .hls import is_hls_url
-        media_page = not video and _is_media_page_url(url)
-        if video:
+        media_page = not dedicated_video and _is_media_page_url(url)
+        if dedicated_video:
             backend = "yt-dlp"
         elif gofile.is_delivery_url(url):
             backend = "aria2"
@@ -1754,6 +1755,9 @@ class QueueManager(QObject):
             backend = "ffmpeg" if is_hls_url(url) else (
                 "yt-dlp" if is_youtube_url(url) else "aria2"
             )
+            # Use video naming and privacy while retaining the paste's URL-based destination.
+            if backend == "yt-dlp" and source_type == SOURCE_PLAIN and not filename:
+                source_type = SOURCE_VIDEO
         if backend in {"ffmpeg", "yt-dlp"}:
             import shutil
             executable = "ffmpeg" if backend == "ffmpeg" else "yt-dlp"
@@ -1766,7 +1770,7 @@ class QueueManager(QObject):
                 return None
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()
-            if video:
+            if source_type == SOURCE_VIDEO:
                 stem = "video"
             elif requested_name:
                 stem = (
@@ -1800,7 +1804,7 @@ class QueueManager(QObject):
         if out_dir:
             dest_dir = out_dir
         else:
-            dest_dir = self._resolve_category_dir(url, category=category if video or media_page else None)
+            dest_dir = self._resolve_category_dir(url, category=category if dedicated_video or media_page else None)
         return PreparedDownload(
             url=url,
             backend=backend,
@@ -2286,10 +2290,15 @@ class QueueManager(QObject):
                 raise OutputPathError("yt-dlp output is not the finished media file")
             return media_output_filename(media_requested_stem(requested), suffix)
 
+        def publish(source, name):
+            size = [0]
+            published, identity = publish_output(work, source, name, return_identity=True, size_out=size)
+            return published, identity, size[0]
+
         if reported:
             public_name = media_name(reported) if use_media_suffix else requested
             try:
-                return publish_output(work, reported, public_name, return_identity=True)
+                return publish(reported, public_name)
             except MissingEngineOutputError as missing:
                 rejection = missing
         else:
@@ -2306,7 +2315,7 @@ class QueueManager(QObject):
             media_name(candidates[0]) if use_media_suffix
             else validate_public_filename(os.path.splitext(requested)[0] + published_suffix)
         )
-        return publish_output(work, candidates[0], fallback, return_identity=True)
+        return publish(candidates[0], fallback)
 
     def _debrid_credential_facts(self) -> dict:
         """Configured-or-not, as booleans. Never the credential itself."""
@@ -3820,6 +3829,9 @@ class QueueManager(QObject):
             self._maybe_start_next()
 
         task = self.tasks.get(tid)
+        if task is not None:
+            task.phase = ""
+            task.download_speed = 0
         self._stop_engine_process((proc, pending_proc), work, _retired,
                                   video=task is not None and task.source_type == SOURCE_VIDEO)
 
@@ -3836,6 +3848,8 @@ class QueueManager(QObject):
             self._hls_line_buffer.pop(tid, None)
             work = self._hls_work.pop(tid, None)
         elif tid in self._extractor_procs or tid in self._extractor_work:
+            t.phase = ""
+            t.download_speed = 0
             proc = self._extractor_procs.pop(tid, None)
             self._extractor_output.pop(tid, None)
             self._extractor_final_path.pop(tid, None)
@@ -5358,6 +5372,8 @@ class QueueManager(QObject):
             self._fail_task(t.id, str(exc))
             return
         from .extractor import (
+            FINAL_PATH_MARKER,
+            MAX_PROGRESS_LINE,
             _is_media_page_url,
             parse_ytdlp_final_path,
             parse_ytdlp_progress,
@@ -5453,61 +5469,121 @@ class QueueManager(QObject):
         self._extractor_line_buffer[t.id] = ""
         title_seen = False
         unsupported_seen = False
+        oversized_tail = None
+        oversized_unsupported = False
+        invalid_final_report = False
+        combined = 0
+        done = known_total = 0
+        streams = {}
 
-        def consume_title(line):
-            nonlocal title_seen
+        def consume_line(line):
+            nonlocal title_seen, combined, done, known_total, unsupported_seen
+            # Exclude machine records before truncation can separate a path from its marker.
+            if "__COVE_" not in line:
+                if line:
+                    if video and (oversized_unsupported or "Unsupported URL" in line):
+                        unsupported_seen = True
+                    self._extractor_output[t.id] = (self._extractor_output[t.id] + line + "\n")[-12000:]
+                return
             if video and not title_seen:
                 title = parse_ytdlp_title(line)
                 if title is not None:
                     title_seen = True
                     t.filename = media_output_filename(video_title_stem(title), ".mp4")
                     self.task_changed.emit(t.id)
-                    return True
-            return False
+                    return
+            final_path = parse_ytdlp_final_path(line)
+            if final_path:
+                self._extractor_final_path[t.id] = final_path
+                return
+            info = parse_ytdlp_progress(line)
+            if not info:
+                return
+            if "combined" in info:
+                combined = info["combined"] or combined
+            elif info["status"] == PHASE_MERGING:
+                t.phase = PHASE_MERGING
+                t.download_speed = 0
+            else:
+                # Each stream starts at zero. Retain its last measurement exactly
+                # once, including when yt-dlp repeats it in a finished record.
+                name = info["filename"]
+                previous, known, _ = streams.get(name, (0, 0, False))
+                count = max(previous, info["downloaded_bytes"])
+                exact = info["total_bytes"]
+                estimate = info["total_bytes_estimate"]
+                size = exact or (estimate if estimate > count else 0)
+                next_done = done - previous + count
+                next_total = known_total - known + size
+                if max(next_done, next_total) >= 2**63:
+                    return
+                streams[name] = (count, size, bool(exact))
+                done, known_total = next_done, next_total
+                if t.phase == PHASE_MERGING:
+                    t.phase = ""
+                t.download_speed = info["speed_bps"]
+            # before_dl can report only the audio size when video uses HLS.
+            # Use it as a lower bound only once every seen stream has an exact size.
+            total = 0
+            if streams and all(size for _, size, _ in streams.values()):
+                total = known_total
+                if all(is_exact for _, _, is_exact in streams.values()):
+                    total = max(total, combined)
+            t.total_bytes = total
+            t.completed_bytes = min(done, total - 1) if total else done
+            self.task_changed.emit(t.id)
 
         def on_read():
-            nonlocal unsupported_seen
+            nonlocal oversized_tail, oversized_unsupported, invalid_final_report
             if self._extractor_procs.get(t.id) is not proc:
                 return
             data = proc.readAllStandardOutput().data().decode("utf-8", errors="replace")
-            output = self._extractor_output.get(t.id, "") + data
-            if video and not unsupported_seen:
-                unsupported_seen = "Unsupported URL" in output
-            self._extractor_output[t.id] = output[-12000:]
             pending = self._extractor_line_buffer.get(t.id, "") + data
-            lines = pending.splitlines(keepends=True)
-            if lines and not lines[-1].endswith(("\n", "\r")):
-                self._extractor_line_buffer[t.id] = lines.pop()
-            else:
-                self._extractor_line_buffer[t.id] = ""
-            for raw_line in lines:
-                line = raw_line.rstrip("\r\n")
-                if consume_title(line):
-                    continue
-                final_path = parse_ytdlp_final_path(line)
-                if final_path:
-                    self._extractor_final_path[t.id] = final_path
-                info = parse_ytdlp_progress(line)
-                if info:
-                    t.total_bytes = 1000
-                    t.completed_bytes = int(info["percent"] * 10)
-                    t.download_speed = int(info.get("speed_bps", 0))
-                    self.task_changed.emit(t.id)
+            lines = pending.replace("\r", "\n").split("\n")
+            self._extractor_line_buffer[t.id] = ""
+            for index, line in enumerate(lines):
+                if self._extractor_procs.get(t.id) is not proc:
+                    return
+                complete = index < len(lines) - 1
+                if oversized_tail is not None or len(line) > MAX_PROGRESS_LINE:
+                    if oversized_tail is None and line.startswith(FINAL_PATH_MARKER):
+                        invalid_final_report = True
+                    # Keep enough overlap to see split markers. An empty tail
+                    # discards the rest of a marked line, even after the marker rolls off.
+                    if oversized_tail != "":
+                        line = (oversized_tail or "") + line
+                        # A later marker can still disqualify the whole line.
+                        if video and "Unsupported URL" in line:
+                            oversized_unsupported = True
+                        oversized_tail = "" if "__COVE_" in line else line[-12000:]
+                    if complete:
+                        if oversized_tail:
+                            consume_line(oversized_tail)
+                        oversized_tail = None
+                        oversized_unsupported = False
+                elif complete:
+                    consume_line(line)
+                else:
+                    self._extractor_line_buffer[t.id] = line
 
         def on_finished(exit_code, _exit_status):
             if self._extractor_procs.get(t.id) is not proc:
                 proc.deleteLater()
                 return
             on_read()
+            if self._extractor_procs.get(t.id) is not proc:
+                return
+            pending = self._extractor_line_buffer.pop(t.id, "") or oversized_tail
+            if pending:
+                consume_line(pending)
+                if self._extractor_procs.get(t.id) is not proc:
+                    return
             proc.deleteLater()
             self._extractor_procs.pop(t.id, None)
             self._extractor_pause_pending.pop(t.id, None)
             self._extractor_paused_work.discard(t.id)
             output = self._extractor_output.pop(t.id, "")
             reported = self._extractor_final_path.pop(t.id, "")
-            pending = self._extractor_line_buffer.pop(t.id, "")
-            if pending and not consume_title(pending) and not reported:
-                reported = parse_ytdlp_final_path(pending.rstrip("\r\n")) or ""
             work = self._extractor_work.pop(t.id, None) or run_work
             if t.id not in self.tasks:
                 self._cleanup_engine_work(work, video=video)
@@ -5515,13 +5591,16 @@ class QueueManager(QObject):
             if exit_code == 0:
                 self._diag("extractor.publish", "publish_begin", "INFO",
                            task_id=t.id, engine="yt-dlp",
-                           reported=bool(reported))
+                           reported=bool(reported) or invalid_final_report)
                 try:
-                    published, identity = self._publish_extractor_output(
+                    if invalid_final_report:
+                        raise OutputPathError("Extractor final path report exceeded the line limit")
+                    published, identity, published_size = self._publish_extractor_output(
                         work, reported, t.filename if video else requested,
                         use_media_suffix=use_media_suffix, video=video,
                     )
                 except (OSError, OutputPathError) as exc:
+                    t.completed_bytes = t.total_bytes = 0
                     self._diag_engine_work_shape(t, work, reported)
                     self._diag_engine_output_rejected(t, reported, work, exc)
                     if not video:
@@ -5541,8 +5620,7 @@ class QueueManager(QObject):
                     t.output_identity = identity
                     t.status = "completed"
                     t.finished_at = time.time()
-                    t.total_bytes = max(t.total_bytes, 1000)
-                    t.completed_bytes = t.total_bytes
+                    t.total_bytes = t.completed_bytes = published_size
                     t.error = None
                     self._diag("extractor.publish", "publish_success", "INFO",
                                task_id=t.id, engine="yt-dlp",
@@ -5585,6 +5663,8 @@ class QueueManager(QObject):
                     if source_address and unsupported:
                         t.error += "\n" + _MEDIA_URL_UNSUPPORTED_MESSAGE
                 t.finished_at = time.time()
+            t.phase = ""
+            t.download_speed = 0
             self._persist(t)
             self.task_changed.emit(t.id)
             self._maybe_start_next()
@@ -5608,6 +5688,8 @@ class QueueManager(QObject):
             self._cleanup_engine_work(work, video=video)
             if t.id not in self.tasks:
                 return
+            t.phase = ""
+            t.download_speed = 0
             t.status = "error"
             t.error = f"{cmd[0]} failed to start"
             t.finished_at = time.time()
@@ -5650,6 +5732,9 @@ class QueueManager(QObject):
         # percentage no running process stands behind. aria2 tasks keep
         # theirs: their gid already tells the attempts apart, and a status
         # poll corrects the count inside one poll period.
+        if t.backend == "yt-dlp":
+            t.total_bytes = 0
+            t.phase = ""
         if t.backend in ("ffmpeg", "yt-dlp"):
             t.completed_bytes = 0
             t.download_speed = 0

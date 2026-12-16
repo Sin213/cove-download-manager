@@ -3533,6 +3533,14 @@ def _hls_private_path(proc):
 
 
 _EXTRACTOR_TEMPLATE = os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s")
+_EXTRACTOR_PROGRESS = [
+    "--progress", "--print", "before_dl:__COVE_SIZE__:%(filesize,filesize_approx)j",
+    "--progress-template",
+    "download:__COVE_PROGRESS__:%(progress.status)s\t%(progress.downloaded_bytes)s\t"
+    "%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t"
+    "%(progress.filename)j",
+    "--progress-template", "postprocess:__COVE_POSTPROCESS__:%(progress.postprocessor)s %(progress.status)s",
+]
 
 
 def _extractor_private_path(proc):
@@ -3673,7 +3681,7 @@ def test_media_binding_any_keeps_golden_launch(media_binding_env, tmp_path, monk
         assert proc.program == "/usr/bin/yt-dlp"
         assert proc.args == [
             "--newline", "--no-playlist", "--merge-output-format", "mp4",
-            "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+            "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
             f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
             "bv*[height<=1080]+ba/b[height<=1080]/b", "--referer", "https://example.com/",
             "--user-agent", "TestUA", "-o", _EXTRACTOR_TEMPLATE, task.url,
@@ -3844,7 +3852,7 @@ def test_media_binding_extractor_exact_argv(media_binding_env, tmp_path, monkeyp
         "--source-address", "192.0.2.17",
         "--break-match-filters", "!is_live", "--newline", "--no-playlist",
         "--merge-output-format", "mp4", "--no-overwrites", "--no-post-overwrites",
-        "--progress", "--print", f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
+        *_EXTRACTOR_PROGRESS, "--print", f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f", _BOUND_MEDIA_FORMAT, "--referer", "https://example.com/", "--user-agent", "TestUA",
         "-o", _EXTRACTOR_TEMPLATE, task.url,
     ]
@@ -4038,7 +4046,7 @@ def test_media_binding_any_ftp_keeps_original_argv(media_binding_env, tmp_path):
     proc = env[1].instances[0]
     assert proc.args == [
         "--newline", "--no-playlist", "--merge-output-format", "mp4",
-        "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+        "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
         _EXTRACTOR_TEMPLATE, task.url,
@@ -4331,7 +4339,7 @@ def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_p
     assert task.status == "active"
     assert proc.args == [
         "--newline", "--no-playlist", "--merge-output-format", "mp4",
-        "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+        "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
         _EXTRACTOR_TEMPLATE, task.url,
@@ -5192,8 +5200,8 @@ def test_extractor_publishes_requested_stem_with_reported_media_suffix(
     queue._launch(task)
     assert task.status == "active"
     proc = processes.instances[-1]
-    proc.emit_output("[download] 42.5% of 10MiB\n")
-    assert task.completed_bytes == 425
+    proc.emit_output('__COVE_PROGRESS__:downloading\t4456448\t10485760\tNA\tNA\t"movie.mp4"\n')
+    assert (task.completed_bytes, task.total_bytes) == (4456448, 10485760)
 
     private = _extractor_private_path(proc).with_suffix(suffix)
     private.write_bytes(b"extractor output")
@@ -9601,7 +9609,8 @@ def test_youtube_and_hls_keep_url_based_destinations(queue_env, tmp_path, monkey
 
 @pytest.mark.parametrize(("url", "requested", "expected"), [
     ("https://www.youtube.com/watch?v=fake", None, "video.mp4"),
-    ("https://youtu.be/clip%20name.webm", None, "clip%20name.mp4"),
+    # An unnamed YouTube paste uses a placeholder until yt-dlp supplies the title.
+    ("https://youtu.be/clip%20name.webm", None, "video.mp4"),
     ("https://example.com/stream%20name.m3u8", None, "stream%20name.mp4"),
     ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", "Custom%20Name.ogv", "Custom%20Name.mp4"),
 ])

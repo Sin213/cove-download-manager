@@ -16,8 +16,10 @@ from .hls import referrer_origin
 _YOUTUBE_PATH = re.compile(r"^/(?:shorts|live|embed)/[^/]+")
 _ARCHIVE_DETAILS_PATH = re.compile(r"/details/[A-Za-z0-9][A-Za-z0-9._-]*(?:/([^/]+))?")
 _CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-_PROGRESS = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
-_SPEED = re.compile(r"\bat\s+(\d+(?:\.\d+)?)\s*([KMG]iB)/s", re.IGNORECASE)
+PROGRESS_MARKER = "__COVE_PROGRESS__:"
+SIZE_MARKER = "__COVE_SIZE__:"
+POSTPROCESS_MARKER = "__COVE_POSTPROCESS__:"
+MAX_PROGRESS_LINE = 32768
 FINAL_PATH_MARKER = "__COVE_FINAL_FILE__:"
 TITLE_MARKER = "__COVE_TITLE__:"
 
@@ -166,6 +168,13 @@ def ytdlp_command(
         "--no-overwrites",
         "--no-post-overwrites",
         "--progress",
+        "--print", f"before_dl:{SIZE_MARKER}%(filesize,filesize_approx)j",
+        "--progress-template",
+        f"download:{PROGRESS_MARKER}%(progress.status)s\t%(progress.downloaded_bytes)s\t"
+        "%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t"
+        "%(progress.filename)j",
+        "--progress-template",
+        f"postprocess:{POSTPROCESS_MARKER}%(progress.postprocessor)s %(progress.status)s",
         "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f",
@@ -212,13 +221,41 @@ def parse_ytdlp_final_path(line: str) -> str | None:
     return value or None
 
 
-def parse_ytdlp_progress(line: str) -> dict[str, float]:
-    match = _PROGRESS.search(line)
-    if not match:
+def _byte_count(value: str) -> int:
+    if value in ("NA", "null", "None"):
+        return 0
+    # Estimates and speeds can be fractional. Keep exact byte counts as integers.
+    number = int(value) if value.isdecimal() else float(value)
+    if not 0 <= number < 2**63:
+        raise ValueError("Invalid byte count")
+    return int(number)
+
+
+def parse_ytdlp_progress(line: str) -> dict[str, int | str]:
+    """Accept only our bounded machine records, never percentages from engine logs."""
+    if len(line) > MAX_PROGRESS_LINE:
         return {}
-    result = {"percent": min(100.0, float(match.group(1)))}
-    speed = _SPEED.search(line)
-    if speed:
-        scale = {"kib": 1024, "mib": 1024**2, "gib": 1024**3}
-        result["speed_bps"] = float(speed.group(1)) * scale[speed.group(2).lower()]
-    return result
+    try:
+        if line.startswith(SIZE_MARKER):
+            return {"combined": _byte_count(line[len(SIZE_MARKER):])}
+        if line == POSTPROCESS_MARKER + "Merger started":
+            return {"status": "merging"}
+        if not line.startswith(PROGRESS_MARKER):
+            return {}
+        status, done, total, estimate, speed, raw_name = line[len(PROGRESS_MARKER):].split("\t")
+        # Reusing an already downloaded stream reports only its exact final size.
+        if status == "finished" and done == "NA" and total.isdecimal():
+            done = total
+        if status not in ("downloading", "finished") or not done.isdecimal():
+            return {}
+        name = json.loads(raw_name)
+        if not isinstance(name, str) or not name:
+            return {}
+        return {
+            "status": status, "filename": name, "downloaded_bytes": _byte_count(done),
+            "total_bytes": _byte_count(total),
+            "total_bytes_estimate": _byte_count(estimate),
+            "speed_bps": _byte_count(speed),
+        }
+    except (ValueError, RecursionError):
+        return {}

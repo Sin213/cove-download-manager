@@ -216,9 +216,68 @@ def test_command_omits_header_flags_when_absent():
     assert "--user-agent" not in command
 
 
+def test_command_requests_byte_progress_and_postprocessing():
+    cmd = ytdlp_command("https://youtu.be/id", "movie.%(ext)s", executable="yt-dlp")
+    assert ("--print", "before_dl:__COVE_SIZE__:%(filesize,filesize_approx)j") in list(zip(cmd, cmd[1:]))
+    templates = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--progress-template"]
+    assert (
+        "download:__COVE_PROGRESS__:%(progress.status)s\t%(progress.downloaded_bytes)s\t"
+        "%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t"
+        "%(progress.filename)j"
+    ) in templates
+    assert "postprocess:__COVE_POSTPROCESS__:%(progress.postprocessor)s %(progress.status)s" in templates
+
+
 def test_parses_download_progress():
-    result = parse_ytdlp_progress("[download]  42.5% of 10MiB at 2.00MiB/s ETA 00:03")
-    assert result == {"percent": 42.5, "speed_bps": 2 * 1024**2}
+    result = parse_ytdlp_progress(
+        '__COVE_PROGRESS__:downloading\t4456448\t10485760\tNA\t2097152.0\t"C:\\\\movie.f395.mp4"'
+    )
+    assert result.get("downloaded_bytes") == 4456448
+    assert result["total_bytes"] == 10485760
+    assert result["speed_bps"] == 2097152
+    assert result["filename"] == r"C:\movie.f395.mp4"
+    assert result["status"] == "downloading"
+
+
+@pytest.mark.parametrize("record, expected", [
+    ("MetadataParser started", {}),
+    ("MoveFiles started", {}),
+    ("FFmpegMerger started", {}),
+    ("Merger started", {"status": "merging"}),
+    ("Merger finished", {}),
+])
+def test_only_merger_start_reports_merging(record, expected):
+    assert parse_ytdlp_progress("__COVE_POSTPROCESS__:" + record) == expected
+
+
+def test_progress_keeps_exact_and_estimated_sizes_separate():
+    line = '__COVE_PROGRESS__:downloading\t712\t{}\t199360\tNA\t"movie.f616.mp4"'
+    estimated = parse_ytdlp_progress(line.format("NA"))
+    exact = parse_ytdlp_progress(line.format("200000"))
+    assert (estimated.get("total_bytes"), estimated.get("total_bytes_estimate")) == (0, 199360)
+    assert exact["total_bytes"] == 200000
+
+
+def test_reused_stream_only_infers_bytes_from_finished_exact_total():
+    line = '__COVE_PROGRESS__:{}\tNA\t{}\t1500\tNA\t"movie.f395.mp4"'
+    for status, total in [("downloading", "1000"), ("finished", "NA"), ("finished", "1e3"),
+                          ("finished", "-1"), ("finished", "1000.0")]:
+        assert not parse_ytdlp_progress(line.format(status, total))
+    reused = parse_ytdlp_progress(line.format("finished", "1000"))
+    assert reused.get("downloaded_bytes") == 1000
+    assert reused["total_bytes"] == 1000
+
+
+@pytest.mark.parametrize("line", [
+    "[download]  42.5% of 10MiB at 2.00MiB/s ETA 00:03",
+    "noise __COVE_PROGRESS__:downloading\t2\t3\tNA\t4\t\"movie.mp4\"",
+    "__COVE_PROGRESS__:finished\t2",
+    '__COVE_PROGRESS__:downloading\t-1\t3\tNA\t4\t"movie.mp4"',
+    '__COVE_PROGRESS__:downloading\t2\t3\tNA\tinf\t"movie.mp4"',
+    '__COVE_PROGRESS__:downloading\t2\t3\tNA\t4\t"' + "x" * 65536 + '"',
+], ids=["human", "unanchored", "truncated", "negative", "infinite", "oversized"])
+def test_ignores_invalid_download_progress(line):
+    assert not parse_ytdlp_progress(line)
 
 
 _S08C_FULL = "https://media.example.test/account/video?id=123&token=SECRET_S08C#play"

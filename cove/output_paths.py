@@ -509,7 +509,8 @@ class _WindowsPublicationApi:
         ):
             self._raise_last_error("rename", candidate)
 
-    def publish_no_replace(self, work: "WorkDirectory", source_path: Path, candidate: str) -> tuple[int, int]:
+    def publish_no_replace(self, work: "WorkDirectory", source_path: Path, candidate: str,
+                           *, size_out: list[int] | None = None) -> tuple[int, int]:
         if work.native_work_identity is None or work.native_destination_identity is None:
             raise _WindowsApiError(
                 "directory identity validation",
@@ -549,7 +550,10 @@ class _WindowsPublicationApi:
             )
             # Metadata comes from the same pinned handle used for publication,
             # never an independent lookup of its old or new pathname.
-            identity = self._identity(self._file_information(source_handle, source_path))
+            info = self._file_information(source_handle, source_path)
+            identity = self._identity(info)
+            if size_out is not None:
+                size_out[:] = [_pinned_size(info)]
             self._rename_no_replace(source_handle, destination_directory, candidate)
             return identity
         finally:
@@ -1011,9 +1015,13 @@ def _relative_link_supported() -> bool:
     )
 
 
-def _windows_link_candidate(work: WorkDirectory, source_path: Path, candidate: str) -> tuple[int, int] | None:
+def _windows_link_candidate(work: WorkDirectory, source_path: Path, candidate: str,
+                            *, size_out: list[int] | None = None) -> tuple[int, int] | None:
     try:
-        return _windows_publication_api_factory().publish_no_replace(work, source_path, candidate)
+        api = _windows_publication_api_factory()
+        if size_out is None:
+            return api.publish_no_replace(work, source_path, candidate)
+        return api.publish_no_replace(work, source_path, candidate, size_out=size_out)
     except _WindowsApiError as exc:
         if exc.operation == "rename" and exc.winerror_code in {
             _WINDOWS_ERROR_FILE_EXISTS,
@@ -1108,9 +1116,10 @@ def _link_candidate(
     *,
     source_fd: int | None = None,
     allow_copy: bool = False,
+    size_out: list[int] | None = None,
 ) -> tuple[int, int] | None:
     if _is_windows_runtime():
-        return _windows_link_candidate(work, source_path, candidate)
+        return _windows_link_candidate(work, source_path, candidate, size_out=size_out)
 
     if source_fd is None:
         raise OutputPathError("Pinned-inode publication is unsupported")
@@ -1224,6 +1233,18 @@ def cleanup_work_directory(work: WorkDirectory) -> None:
         _close_fd(destination_fd)
 
 
+def _pinned_size(info) -> int:
+    """Size reporting is optional even when publication requires the identity."""
+    try:
+        if _is_windows_runtime():
+            size = (info.file_size_high << 32) | info.file_size_low
+        else:
+            size = info.st_size
+        return size if isinstance(size, int) and 0 <= size < 2**63 else 0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return 0
+
+
 def publish_output(
     work: WorkDirectory,
     source: str | os.PathLike[str],
@@ -1231,11 +1252,13 @@ def publish_output(
     *,
     allow_copy: bool = False,
     return_identity: bool = False,
+    size_out: list[int] | None = None,
 ) -> Path | tuple[Path, tuple[int, int] | None]:
     """Publish without clobbering; opt-in copying is non-atomic and may be slow.
 
     The default preserves media publication's baseline hardlink-only behavior.
     Callers allowing copy must arrange to run publication off the UI thread.
+    On success, size_out holds the pinned source's byte count or zero if unknown.
     """
 
     source_path = validate_engine_output(work, source)
@@ -1244,10 +1267,12 @@ def publish_output(
     try:
         info = os.fstat(source_fd) if source_fd is not None else None
         identity = (info.st_dev, info.st_ino) if info is not None else None
+        if size_out is not None and info is not None:
+            size_out[:] = [_pinned_size(info)]
         for candidate in collision_candidates(requested):
             try:
                 copied_identity = _link_candidate(work, source_path, candidate, source_fd=source_fd,
-                                                  allow_copy=allow_copy)
+                                                  allow_copy=allow_copy, size_out=size_out)
                 identity = copied_identity or identity
             except FileExistsError:
                 continue

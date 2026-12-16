@@ -86,6 +86,7 @@ from .queue import (
     MAGNET_P2P_CONSENT_DECLINED,
     P2P_ALLOW,
     P2P_NEEDS_CONSENT,
+    PHASE_MERGING,
     PHASE_METADATA,
     SOURCE_VIDEO,
     TORRENT_PREFLIGHT_FAILED,
@@ -2812,7 +2813,7 @@ class MainWindow(QMainWindow):
             item.setToolTip(COL_STATUS, "")
         completed = task.interpolated_completed_bytes()
         if task.total_bytes > 0:
-            pct = int(completed * 100 / task.total_bytes)
+            pct = completed * 100 // task.total_bytes
             bar.setValue(pct)
             seg_hint = f" [{task.segments}x]" if task.segments > 1 and task.backend != "ffmpeg" else ""
             bar.setFormat(f"{pct}%{seg_hint}")
@@ -2828,6 +2829,8 @@ class MainWindow(QMainWindow):
                 item.setText(COL_SIZE, f"{e // 60}:{e % 60:02d} / {d // 60}:{d % 60:02d}")
             else:
                 item.setText(COL_SIZE, "--")
+        elif task.backend == "yt-dlp" and task.status == "completed" and task.total_bytes == 0:
+            item.setText(COL_SIZE, "—")
         else:
             size_text = (
                 f"{_human_bytes(completed)} / {_human_bytes(task.total_bytes)}"
@@ -3010,4 +3013,6 @@ def task_status_label(task) -> str:
     """
     if task.status == "active" and getattr(task, "phase", "") == PHASE_METADATA:
         return "Fetching metadata"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_MERGING:
+        return "Merging"
     return _status_label(task.status)

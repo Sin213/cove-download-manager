@@ -162,6 +162,8 @@ def task_snapshot(task: DownloadTask) -> dict[str, Any]:
     total = max(0, int(task.total_bytes or 0))
     completed = max(0, int(task.completed_bytes or 0))
     progress = round(completed * 100.0 / total, 2) if total else 0.0
+    if task.backend == "yt-dlp" and task.status != "completed":
+        progress = min(progress, 99.99)
     return {
         "task_id": int(task.id),
         "gid": task.gid or None,
