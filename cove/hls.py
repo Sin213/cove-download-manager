@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from ipaddress import IPv6Address
+from pathlib import Path
 from urllib.parse import urlparse, urlsplit
 
 _TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+)\.(\d+)")
@@ -106,6 +109,17 @@ def referrer_origin(referrer: str) -> str:
     return f"{page.scheme.lower()}://{host}{port_suffix}/"
 
 
+def resolve_ffmpeg(*, bundled_only: bool = False) -> str | None:
+    appdir = os.environ.get("APPDIR")
+    if appdir:
+        candidate = Path(appdir).absolute() / "usr" / "bin" / "ffmpeg"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    if bundled_only:
+        return None
+    return shutil.which("ffmpeg")
+
+
 def ffmpeg_command(
     url: str,
     output_path: str,
@@ -115,7 +129,7 @@ def ffmpeg_command(
 ) -> list[str]:
     # No explicit "-bsf:a aac_adtstoasc": the MP4 muxer auto-inserts it for
     # ADTS AAC input, and forcing it fails HLS streams with non-AAC audio.
-    cmd = ["ffmpeg", "-n"]
+    cmd = [resolve_ffmpeg(bundled_only=True) or "ffmpeg", "-n"]
     origin = referrer_origin(referrer)
     if origin:
         # Input options must precede -i; the hls demuxer forwards these

@@ -1758,14 +1758,12 @@ class QueueManager(QObject):
             if backend == "yt-dlp" and source_type == SOURCE_PLAIN and not filename:
                 source_type = SOURCE_VIDEO
         if backend in {"ffmpeg", "yt-dlp"}:
-            import shutil
-            executable = "ffmpeg" if backend == "ffmpeg" else "yt-dlp"
-            found = shutil.which(executable)
-            if backend == "yt-dlp":
-                from .extractor import resolve_ytdlp
-                found = resolve_ytdlp()
+            from .extractor import resolve_ytdlp
+            from .hls import resolve_ffmpeg
+
+            found = resolve_ffmpeg() if backend == "ffmpeg" else resolve_ytdlp()
             if not found:
-                self.error.emit(f"{executable} is required for this video download")
+                self.error.emit(f"{backend} is required for this video download")
                 return None
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()

@@ -53,6 +53,11 @@ SRC_DIR="Cove Download Manager-${ARCH}"
 [ -d "$SRC_DIR" ] || { echo "AppDir '$SRC_DIR' not found" >&2; exit 1; }
 mv "$SRC_DIR" Cove.AppDir
 
+if ! python3 packaging/ffmpeg/install.py Cove.AppDir; then
+    rm -rf Cove.AppDir
+    exit 1
+fi
+
 # Locate appimagetool (python-appimage caches it).
 APPIMAGETOOL="$HOME/.cache/python-appimage/bin/.appimagetool-continuous.appdir.${ARCH}/AppRun"
 if [ ! -x "$APPIMAGETOOL" ]; then

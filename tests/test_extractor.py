@@ -122,6 +122,28 @@ def test_command_uses_mp4_output_template():
     assert "/tmp/Title.%(ext)s" in command
 
 
+def test_ytdlp_uses_bundled_ffmpeg_directory_without_changing_binding_options(tmp_path, monkeypatch):
+    appdir = tmp_path / "Cove AppDir"
+    bin_dir = appdir / "usr" / "bin"
+    bin_dir.mkdir(parents=True)
+    monkeypatch.setenv("APPDIR", str(appdir))
+    url = "https://youtu.be/id"
+    options = {"executable": "yt-dlp", "source_address": "127.0.0.2"}
+    monkeypatch.setattr("shutil.which", lambda name: f"/host/bin/{name}")
+    baseline = ytdlp_command(url, "movie.%(ext)s", **options)
+    assert "--ffmpeg-location" not in baseline
+
+    for name in ("ffmpeg", "ffprobe"):
+        tool = bin_dir / name
+        tool.touch()
+        tool.chmod(0o755)
+    command = ytdlp_command(url, "movie.%(ext)s", **options)
+    option = command.index("--ffmpeg-location")
+    assert command[option + 1] == str(bin_dir)
+    assert option > command.index("--source-address")
+    assert command[:option] + command[option + 2:] == baseline
+
+
 def test_parses_machine_readable_final_path():
     assert parse_ytdlp_final_path(f"{FINAL_PATH_MARKER}/tmp/final.mp4") == "/tmp/final.mp4"
     assert parse_ytdlp_final_path("[download] 100% of 1.00MiB") is None

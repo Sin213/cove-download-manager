@@ -136,6 +136,27 @@ chmod +x Cove-Download-Manager-*.AppImage
 The AppImage requires `aria2` on `PATH` (`sudo pacman -S aria2`,
 `sudo apt install aria2`, or your distro's equivalent).
 
+The x86_64 AppImage includes FFmpeg and FFprobe N-129398-gbfce5ca571 from
+yt-dlp/FFmpeg-Builds for HLS downloads and yt-dlp merges. These binaries use
+the host's glibc 2.28 or newer. The GPLv3 license and
+[FFmpeg notice](packaging/ffmpeg/THIRD-PARTY-FFmpeg.txt) are in
+`usr/share/doc/cove-download-manager/ffmpeg/` inside the AppImage.
+
+The [FFmpeg Corresponding Source release](https://github.com/Sin213/cove-download-manager/releases/tag/ffmpeg-source-N-129398-gbfce5ca571)
+offers the source for the GPLv3 binaries at no charge.
+
+- `ffmpeg-N-129398-gbfce5ca571-source.tar.xz` contains FFmpeg commit `bfce5ca571a79b413a9e10f901f0ba23f342c6c9`.
+- `ffmpeg-builds-autobuild-2026-11-29-21-54-source.tar.xz` contains the tagged upstream builder recipes.
+- `ffmpeg-N-129398-gbfce5ca571-dependencies-source.tar.xz` contains the 122 dependency stages with source downloads, including vendored rav1e crates.
+- `SOURCE-MANIFEST.txt` lists the source pins and paths. `sha256sum -c SHA256SUMS` verifies the archives and manifest.
+
+Use the upstream builder and the source manifest to rebuild. The rav1e
+`cc` 1.12.0 pin is inferred from crate availability at build time. The
+fdk-aac, zvbi, whisper, and mingw stages are outside the build's closure.
+General-purpose build tools and system libraries are excluded under GPLv3
+section 1. Cove will keep the source release available for as long as any
+AppImage using this pin is offered, and for at least three years.
+
 ### Linux - Debian / Ubuntu
 
 ```bash
@@ -143,7 +164,8 @@ sudo dpkg -i cove-download-manager_<version>_amd64.deb
 sudo apt -f install   # if dependencies are missing
 ```
 
-The `.deb` declares `Depends: aria2, yt-dlp`, so apt pulls both in for you.
+The `.deb` declares `aria2`, `yt-dlp`, and `ffmpeg` as dependencies so apt
+installs them for you.
 
 ### Windows
 
@@ -776,6 +798,57 @@ Artifacts land in `release/` with matching `.sha256` sidecars. Windows builds
 also stage `Cove-AI-Client-<version>.zip`. The native Windows builder downloads
 the official `yt-dlp.exe` automatically when it is not already under
 `build\yt-dlp-win`; use `-YtDlpExe PATH` or `COVE_YTDLP_EXE` to supply one.
+
+The AppImage build downloads a pinned FFmpeg archive and checks its SHA-256
+against `packaging/ffmpeg/manifest.json`. To use a pre-downloaded copy, run
+`COVE_FFMPEG_ARCHIVE=/absolute/path/to/ffmpeg.tar.xz ./build.sh`.
+The same SHA-256 check applies to the supplied archive.
+
+### Publish the FFmpeg source release
+
+Publish one release for this FFmpeg pin using the five preserved source
+assets and keep them immutable. From the repository root, set `source_dir`
+to the directory containing those files. Verify the files locally before
+creating the public release. `--latest=false` keeps the source release out
+of the app's latest-release lookup.
+
+```bash
+source_dir=/path/to/source-assets
+source_repo=Sin213/cove-download-manager
+source_tag=ffmpeg-source-N-129398-gbfce5ca571
+source_manifest=packaging/ffmpeg/manifest.json
+
+python3 packaging/ffmpeg/check_source_release.py "$source_manifest" --local-dir "$source_dir" &&
+gh release create "$source_tag" --repo "$source_repo" --latest=false \
+  --title "FFmpeg Corresponding Source N-129398-gbfce5ca571" \
+  --notes "Corresponding Source for the GPLv3 FFmpeg and FFprobe in the Cove AppImage." \
+  "$source_dir/ffmpeg-N-129398-gbfce5ca571-source.tar.xz" \
+  "$source_dir/ffmpeg-builds-autobuild-2026-11-29-21-54-source.tar.xz" \
+  "$source_dir/ffmpeg-N-129398-gbfce5ca571-dependencies-source.tar.xz" \
+  "$source_dir/SOURCE-MANIFEST.txt" \
+  "$source_dir/SHA256SUMS"
+```
+
+Both release workflow jobs verify the published assets against the manifest.
+The AppImage job checks before uploading the workflow artifact on tag pushes
+and manual runs. The publish job checks again before uploading to the release.
+To verify an existing source release, run the following check.
+
+```bash
+set -o pipefail
+gh api "repos/$source_repo/releases/tags/$source_tag" |
+  python3 packaging/ffmpeg/check_source_release.py "$source_manifest" -
+```
+
+For source recovery or inspection, run
+`./packaging/ffmpeg/make-source-bundle.sh /path/to/recovery-output`. The
+recovery tool is separate from release builds and uses Docker, Git, GNU tar,
+XZ, Cargo, and Python 3. Set `TMPDIR` to a filesystem with room for several
+gigabytes of unpacked source. Set `COVE_FFMPEG_SRC_CACHE` to a writable
+upstream builder `.cache/downloads` directory to reuse downloaded sources.
+The tool leaves reconstructed files for inspection and returns an error if
+any file differs from the manifest pins. Use only verified files for this
+source release.
 
 ---
 

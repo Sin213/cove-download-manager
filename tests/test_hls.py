@@ -1,4 +1,28 @@
-from cove.hls import is_hls_url, parse_ffmpeg_progress, ffmpeg_command
+import os
+
+from cove.hls import ffmpeg_command, is_hls_url, parse_ffmpeg_progress, resolve_ffmpeg
+
+
+def test_ffmpeg_prefers_appdir_and_uses_bare_command_with_path_fallback(tmp_path, monkeypatch):
+    appdir = tmp_path / "Cove AppDir"
+    bundled_tool = appdir / "usr" / "bin" / "ffmpeg"
+    host_tool = tmp_path / "host" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    for path in (host_tool, bundled_tool):
+        path.parent.mkdir(parents=True)
+        path.touch()
+        path.chmod(0o755)
+    monkeypatch.setenv("APPDIR", str(appdir))
+    monkeypatch.setenv("PATH", str(host_tool.parent))
+
+    args = ("https://example.com/stream.m3u8", "/tmp/out.mp4")
+    assert resolve_ffmpeg() == str(bundled_tool)
+    assert ffmpeg_command(*args)[0] == str(bundled_tool)
+
+    bundled_tool.unlink()
+    assert resolve_ffmpeg() == str(host_tool)
+    monkeypatch.delenv("APPDIR")
+    assert resolve_ffmpeg() == str(host_tool)
+    assert ffmpeg_command(*args)[0] == "ffmpeg"
 
 
 class TestIsHlsUrl:
@@ -53,7 +77,8 @@ class TestParseFfmpegProgress:
 
 
 class TestFfmpegCommand:
-    def test_basic_command(self):
+    def test_basic_command(self, monkeypatch):
+        monkeypatch.delenv("APPDIR", raising=False)
         cmd = ffmpeg_command("https://example.com/stream.m3u8", "/tmp/out.mp4")
         assert cmd == [
             "ffmpeg", "-n", "-i", "https://example.com/stream.m3u8",

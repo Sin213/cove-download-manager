@@ -10,7 +10,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
-from .hls import referrer_origin
+from .hls import referrer_origin, resolve_ffmpeg
 
 
 _YOUTUBE_PATH = re.compile(r"^/(?:shorts|live|embed)/[^/]+")
@@ -158,6 +158,9 @@ def ytdlp_command(
         url = parsed._replace(netloc=parsed.netloc.lower(), fragment="").geturl()
     elif print_title:
         cmd += ["--ignore-config", "--no-plugin-dirs", "--playlist-items", "1"]
+    bundled_ffmpeg = resolve_ffmpeg(bundled_only=True)
+    if bundled_ffmpeg:
+        cmd += ["--ffmpeg-location", str(Path(bundled_ffmpeg).parent)]
     if print_title:
         cmd += ["--print", f"before_dl:{TITLE_MARKER}%(title)j"]
     cmd += [

@@ -98,8 +98,9 @@ FFMPEG = shutil.which("ffmpeg")
     (MARKER, UA), ("", ""), ("session=abc", "Cove/é"),
     (MARKER + "\r\nX-Test: synthetic", "Cove\r\nUA"),
 ])
-def test_hc03_argv_carries_only_validated_origin(referrer, origin, cookies, user_agent):
+def test_hc03_argv_carries_only_validated_origin(referrer, origin, cookies, user_agent, monkeypatch):
     # Mirror the production call: stored task.cookies is deliberately omitted.
+    monkeypatch.delenv("APPDIR", raising=False)
     task = SimpleNamespace(cookies=cookies, referrer=referrer, user_agent=user_agent)
     cmd = ffmpeg_command(
         "https://stream.example/master.m3u8", "/tmp/out.ts",

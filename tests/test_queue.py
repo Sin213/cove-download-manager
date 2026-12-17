@@ -3663,6 +3663,8 @@ def test_media_binding_any_keeps_golden_launch(media_binding_env, tmp_path, monk
     queue = env[0]
     queue.settings.torrent_network_interface = ""
     monkeypatch.setenv("HTTPS_PROXY", "http://user:SECRETPW@proxy.invalid:8080")
+    monkeypatch.delenv("APPDIR", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
 
     def forbidden_lookup(_name):
         pytest.fail("Any interface must not consult interface lookups")
@@ -9555,6 +9557,37 @@ def test_prepare_url_ytdlp_and_hls_requests_are_still_committable(queue_env, mon
         assert prepared.backend == backend, url
         tid = queue.commit_prepared(prepared)
         assert queue.tasks[tid].backend == backend, url
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+def test_hls_uses_appimage_ffmpeg_without_system_ffmpeg(
+    queue_env, fake_process, tmp_path, monkeypatch, bundled,
+):
+    q, _rpc, _db = queue_env()
+    appdir = tmp_path / "Cove AppDir"
+    executable = appdir / "usr" / "bin" / "ffmpeg"
+    monkeypatch.setenv("APPDIR", str(appdir))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    if bundled:
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        executable.chmod(0o755)
+
+    errors = []
+    q.error.connect(errors.append)
+    tid = q.add_url("https://example.com/live/stream.m3u8")
+
+    if not bundled:
+        assert tid is None
+        assert errors == ["ffmpeg is required for this video download"]
+        return
+
+    assert tid is not None
+    task = q.tasks[tid]
+    assert task.backend == "ffmpeg"
+    q._launch_hls(task)
+    assert fake_process.instances[-1].program == str(executable)
+    assert not errors
 
 
 @pytest.mark.parametrize(("url", "expected"), [
