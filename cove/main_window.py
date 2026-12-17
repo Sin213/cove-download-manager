@@ -88,6 +88,8 @@ from .queue import (
     P2P_NEEDS_CONSENT,
     PHASE_MERGING,
     PHASE_METADATA,
+    PHASE_PAUSING,
+    PHASE_PREPARING,
     SOURCE_VIDEO,
     TORRENT_PREFLIGHT_FAILED,
     DownloadTask,
@@ -254,6 +256,8 @@ def _human_eta(seconds: int) -> str:
 
 
 def _speed_eta(task: DownloadTask, completed: int) -> str:
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PAUSING:
+        return "0 B/s"
     if task.status != "active" or task.download_speed <= 0:
         return "—"
     speed = _human_speed(task.download_speed)
@@ -3015,4 +3019,8 @@ def task_status_label(task) -> str:
         return "Fetching metadata"
     if task.status == "active" and getattr(task, "phase", "") == PHASE_MERGING:
         return "Merging"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PAUSING:
+        return "Pausing"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PREPARING:
+        return "Preparing"
     return _status_label(task.status)

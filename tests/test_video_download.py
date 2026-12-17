@@ -1,10 +1,11 @@
 """Explicit video intake, extraction and publication without an external engine."""
 
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 from PySide6.QtWidgets import QDialogButtonBox, QLineEdit
@@ -12,7 +13,9 @@ from PySide6.QtWidgets import QDialogButtonBox, QLineEdit
 from cove import db, debrid, diagnostics, dialogs, extractor, gofile, main_window, output_paths, queue
 from cove.api_server import task_snapshot
 from cove.output_paths import validate_public_filename
-from tests.test_queue import _extractor_private_path, _row, fake_process, queue_env
+from tests.test_queue import (
+    _DeferredSpawn, _extractor_private_path, _row, _running, _sync_spawn, fake_process, queue_env,
+)
 
 
 URL = "http://h/watch?token=SECRET"
@@ -113,12 +116,19 @@ def test_pasted_youtube_title_survives_restart_and_retry(manager):
     task = manager.tasks[tid] = queue._task_from_persisted_row(row)
     assert row["category"] == "Videos"
     assert (task.source_type, task.out_dir, task.cookies) == ("video", manager.settings.download_dir, "")
+    seen = []
+    manager.task_changed.connect(lambda _: seen.append((task.status, task.phase, task.completed_bytes, task.total_bytes)))
     manager._launch(task)
+    assert seen[0] == ("active", "preparing", 0, 0)
     first = manager._extractor_procs[tid]
     assert PRINT in first.args and "--add-header" not in first.args
     first.emit_output(TITLE + '"Old title"\n')
+    first.emit_output(MERGING)
+    assert main_window.task_status_label(task) == "Merging"
     first.finish(1)
+    seen.clear()
     manager._launch(task)
+    assert seen[0] == ("active", "preparing", 0, 0)
     assert task.filename == "video.mp4"
     second = manager._extractor_procs[tid]
     second.emit_output(TITLE + '"New   title"\n')
@@ -237,7 +247,375 @@ def progress(done, total="NA", *, estimate="NA", speed="NA", stream="movie.f395.
 MERGING = "__COVE_POSTPROCESS__:Merger started\n"
 
 
-def test_resume_counts_already_downloaded_video(manager, running):
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+@pytest.mark.parametrize("wide", [False, True])
+def test_pause_feedback_precedes_exit(manager, running, monkeypatch, platform, wide):
+    task, proc = running
+    _running(manager)
+    _sync_spawn(manager)
+    manager.rpc.pause_all = lambda: None
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform=platform))
+    proc.finish_on_terminate = False
+    proc.kill = Mock()  # Keep exit asynchronous even on Windows.
+    proc.emit_output(progress(42, 100, speed=123))
+    changes = []
+    manager.task_changed.connect(lambda tid: changes.append(
+        (task.status, main_window.task_status_label(task), task.download_speed)))
+
+    def persisted():
+        with db.connect() as conn:
+            return conn.execute("SELECT status FROM downloads WHERE id=?", (task.id,)).fetchone()[0]
+
+    if wide:
+        manager.stop_queue()
+    else:
+        manager.pause(task.id)
+    assert changes == [("active", "Pausing", 0)]
+    assert persisted() == "active"
+    assert render_row(task)[0][main_window.COL_SPEED] == "0 B/s"
+    assert (proc.kill.call_count, proc.terminate_calls) == ((1, 0) if platform == "win32" else (0, 1))
+    manager.resume(task.id)
+    assert task.id not in manager._extractor_procs
+    proc.emit_output(TITLE + '"Late"\n' + progress(99, 100))
+    assert (task.filename, task.completed_bytes) == ("video.mp4", 42)
+    proc.finish(-9)
+    assert changes[1:] == [("paused", "Paused", 0)]
+    assert persisted() == "paused" and not task.phase
+    # The Windows fake has no PID, so its worker's exit is unconfirmed.
+    assert (task.id in manager._extractor_paused_work) == (platform == "linux")
+
+
+@pytest.mark.parametrize("result", [0, 1, "failed_start"])
+@pytest.mark.parametrize("engine_first", [True, False])
+def test_windows_pause_dispatches_tree_stop(manager, running, monkeypatch, result, engine_first):
+    task, proc = running
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    monkeypatch.setattr(proc, "processId", lambda: 12345)
+    proc.kill = Mock()  # Engine exit is a separate event from helper exit.
+    manager.pause(task.id)
+    manager.pause(task.id)
+    engine, helper = queue.QProcess.instances
+    assert engine is proc and helper.parent is manager
+    assert helper.program == os.path.join("C:/Windows", "System32", "taskkill.exe")
+    assert helper.args == ["/F", "/T", "/PID", "12345"]
+    assert proc.terminate_calls == 0 and not proc.kill.called
+    work = manager._extractor_work[task.id]
+    if engine_first:
+        proc.finish(-9)
+        assert task.status == "active" and task.phase == "pausing"
+    if result == "failed_start":
+        helper.fail_to_start()
+    else:
+        helper.finish(result)
+    assert helper.deleted and proc.kill.call_count == int(result != 0 and not engine_first)
+    if not engine_first:
+        assert task.status == "active" and task.phase == "pausing"
+        proc.finish(-9)
+    assert task.status == "paused"
+    assert (task.id in manager._extractor_paused_work) == (result == 0)
+    assert (manager._extractor_work.get(task.id) is work) == (result == 0)
+    manager.remove(task.id)
+    assert work.path.exists() == (result != 0)
+
+
+def test_remove_while_windows_tree_stop_unconfirmed(manager, running, monkeypatch):
+    task, proc = running
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    monkeypatch.setattr(proc, "processId", lambda: 12345)
+    work = manager._extractor_work[task.id]
+    manager.pause(task.id)
+    helper = queue.QProcess.instances[-1]
+    proc.finish(-9)
+    manager.remove(task.id)
+    helper.finish(1)
+    assert work.path.exists() and task.id not in manager._extractor_pause_pending
+
+
+@pytest.mark.parametrize("action", ["pause", "remove", "shutdown"])
+def test_pending_pause_owns_work_until_exit(manager, running, monkeypatch, action):
+    task, proc = running
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="linux"))
+    proc.finish_on_terminate = False
+    partial = _extractor_private_path(proc).with_suffix(".mp4.part")
+    partial.write_bytes(b"partial")
+    manager.pause(task.id)
+    if action == "remove":
+        manager.remove(task.id)
+    elif action == "shutdown":
+        _running(manager)
+        _sync_spawn(manager)
+        manager.rpc.pause_all = lambda: None
+        manager.stop_queue()
+        manager.start_queue()
+        manager._drain_publications()
+    else:
+        manager.pause(task.id)
+    assert partial.exists() and proc.state() == proc.Running
+    assert (proc.terminate_calls, proc.kill_calls) == (1, 0)
+    changed = []
+    manager.task_changed.connect(changed.append)
+    proc.finish(-15)
+    proc.finished.emit(-15, 0)
+    assert task.id not in manager._extractor_pause_pending
+    if action == "remove":
+        assert task.id not in manager.tasks and not partial.parent.exists() and not changed
+    else:
+        assert partial.read_bytes() == b"partial"
+        assert task.status == "paused" and changed == [task.id]
+
+
+@pytest.fixture
+def resumable_stop(monkeypatch):
+    # The ordinary fake has no Windows PID. Model an orderly POSIX exit.
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="linux"))
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["automatic", "manual"])
+def test_pause_slot_order(manager, running, resumable_stop, restart):
+    a, proc = running
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 1
+    b = manager.tasks[manager.add_url(URL + "&new", source_type="video")]
+    b.created_at = a.created_at + 1
+    counts = []
+    manager.task_changed.connect(lambda _: counts.append(manager._active_count()))
+    proc.finish_on_terminate = False
+    if restart:
+        manager.stop_queue()
+        manager.start_queue()
+    else:
+        manager.pause(a.id)
+    assert (a.status, b.status) == ("active", "queued")
+    proc.finish(-15)
+    assert (a.status, b.status) == (("active", "queued") if restart else ("paused", "active"))
+    assert list(manager._extractor_procs) == [a.id if restart else b.id] and max(counts) == 1
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_queued_video_title_after_restart(manager, running, monkeypatch, queue_env, platform):
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform=platform))
+    task, proc = running
+    assert task.filename == "video.mp4"
+    proc.emit_output(TITLE + '"Known"\n' + progress(75, 100))
+    assert task.interpolated_completed_bytes() == 75
+    manager.pause(task.id)
+    assert (task.id in manager._extractor_paused_work) == (platform == "linux")
+    manager._running = False
+    manager.resume(task.id)
+    restarted, _, _ = queue_env()
+    restored = restarted.tasks[task.id]
+    assert task.shown_bytes == 0
+    for row in (task, restored):
+        assert (row.status, row.filename, row.completed_bytes, row.total_bytes) == ("queued", "Known.mp4", 0, 0)
+    restarted.force_start(task.id)
+    assert (restored.filename, restored.completed_bytes, restored.total_bytes) == ("Known.mp4", 0, 0)
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM downloads WHERE id=?", (task.id,)).fetchone()
+    assert row["status"] == "active" and row["filename"] == "Known.mp4"
+    restarted._extractor_procs[task.id].finish(1)
+    restarted.resume(task.id)
+    assert restored.status == "queued" and restored.filename == "video.mp4"
+
+
+@pytest.mark.parametrize("work_state", ["reused", "missing", "restored", "replaced"])
+def test_resume_measurements(manager, running, work_state, resumable_stop):
+    task, first = running
+    _running(manager)
+    work = _extractor_private_path(first).parent
+    first.emit_output(TITLE + '"Known"\n' + progress(75, 100, speed=50))
+    manager.pause(task.id)
+    reuse = work_state == "reused"
+    if work_state == "replaced":
+        work.rename(work.with_name("moved"))
+        work.mkdir()
+    elif not reuse:
+        work.rmdir()
+    if work_state == "restored":
+        manager._retire_extractor_run(task.id)
+        with db.connect() as conn:
+            row = conn.execute("SELECT * FROM downloads WHERE id=?", (task.id,)).fetchone()
+        task = manager.tasks[task.id] = queue._task_from_persisted_row(row)
+    snapshots = []
+    manager.task_changed.connect(lambda tid: snapshots.append(
+        (task.filename, task.completed_bytes, task.total_bytes, task.phase)) if task.status == "active" else None)
+    manager.resume(task.id)
+    second = manager._extractor_procs[task.id]
+    assert (_extractor_private_path(second).parent == work) == reuse
+    cells, bar = render_row(task)
+    assert snapshots[0] == ("Known.mp4", 0, 0, "preparing")
+    assert cells[main_window.COL_STATUS] == "Preparing"
+    bar.setFormat.assert_called_once_with("—")
+    first.emit_output(TITLE + '"Late"\n' + progress(99, 100))
+    second.emit_output('__COVE_SIZE__:100\n__COVE_PROGRESS__:broken\n')
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM downloads WHERE id=?", (task.id,)).fetchone()
+    restored = queue._task_from_persisted_row(row)
+    assert row["status"] == "active"
+    assert (restored.filename, restored.completed_bytes, restored.total_bytes) == ("Known.mp4", 0, 0)
+    assert all(s == snapshots[0] for s in snapshots)
+    second.emit_output(progress(30, 100))
+    assert snapshots[-1] == ("Known.mp4", 30, 100, "")
+    assert main_window.task_status_label(task) == "Downloading"
+    assert task.interpolated_completed_bytes() == 30
+
+
+@pytest.mark.parametrize("failed_start", [True, False])
+def test_failed_resume_queued_retry_has_no_progress(manager, running, resumable_stop, queue_env, failed_start):
+    task, first = running
+    _sync_spawn(_running(manager))
+    first.emit_output(progress(75, 100))
+    manager.pause(task.id)
+    manager.resume(task.id)
+    second = manager._extractor_procs[task.id]
+    assert task.phase == "preparing"
+    if failed_start:
+        second.fail_to_start()
+    else:
+        second.finish(1)
+    assert task.status == "error"
+    manager.stop_queue()
+    manager.resume(task.id)
+    restarted, _, _ = queue_env()
+    restored = restarted.tasks[task.id]
+    assert (restored.status, restored.completed_bytes, restored.total_bytes) == ("queued", 0, 0)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_delayed_pause_all_preserves_live_extractor(manager, running, failed, resumable_stop):
+    task, first = running
+    _running(manager)
+    spawn = _DeferredSpawn(manager)
+    manager.stop_queue()
+    held = spawn.take("pause_all")
+    assert task.status == "paused"
+    manager.resume(task.id)
+    manager.force_start(task.id)
+    live = manager._extractor_procs[task.id]
+    work = manager._extractor_work[task.id]
+    partial = work.path / "movie.mp4.part"
+    partial.write_bytes(b"live")
+    (spawn.fail if failed else spawn.run)(held)
+    assert task.status == "active"
+    manager._launch(task)
+    manager._launch_extractor(task)
+    assert queue.QProcess.instances == [first, live] and live.state() == live.Running
+    assert manager._extractor_procs[task.id] is live
+    assert manager._extractor_work[task.id] is work and partial.read_bytes() == b"live"
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+@pytest.mark.parametrize("reuse", [True, False])
+def test_resume_has_one_guarded_active_write(manager, running, monkeypatch, fail_at, reuse, resumable_stop):
+    task, first = running
+    first.emit_output(progress(75, 100))
+    manager.pause(task.id)
+    if not reuse:
+        _extractor_private_path(first).parent.rmdir()
+    manager.resume(task.id)  # Parked scheduler leaves it queued.
+    effects = [DEFAULT] * (fail_at - 1) + [OSError("database unavailable")]
+    persist = Mock(wraps=manager._persist, side_effect=effects)
+    monkeypatch.setattr(manager, "_persist", persist)
+    if fail_at == 1:
+        with pytest.raises(OSError, match="database unavailable"):
+            manager.force_start(task.id)
+        assert task.status == "queued" and task.id not in manager._extractor_procs
+    else:
+        manager.force_start(task.id)
+        assert task.status == "active" and task.id in manager._extractor_procs
+    assert task.completed_bytes == task.total_bytes == 0
+    persist.assert_called_once_with(task)
+
+
+@pytest.mark.parametrize("failure", ["interface", "unverified", "filename"])
+def test_failed_video_resume_retries_fresh(manager, running, monkeypatch, failure, resumable_stop):
+    task, first = running
+    _running(manager)
+    first.emit_output(TITLE + '"Old"\n' + progress(75, 100))
+    work = _extractor_private_path(first).parent
+    manager.pause(task.id)
+    with monkeypatch.context() as patch:
+        if failure == "interface":
+            patch.setattr(manager, "_media_engine_source_address",
+                          Mock(side_effect=queue.netiface.NetworkInterfaceUnavailable("offline")))
+        elif failure == "unverified":
+            patch.setattr(manager, "_media_engine_source_address", lambda _: "127.0.0.1")
+            patch.setattr(extractor, "ytdlp_request_handlers", lambda _: None)
+        else:
+            task.filename = "../invalid.mp4"
+        manager.resume(task.id)
+    assert task.status == "error" and task.id not in manager._extractor_paused_work
+    assert work.exists()
+    manager.resume(task.id)
+    assert not work.exists() and task.id in manager._extractor_procs
+    assert (task.filename, task.completed_bytes, task.total_bytes, task.phase) == ("video.mp4", 0, 0, "preparing")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows engine process tree")
+@pytest.mark.parametrize("fail_helper", [False, True], ids=["tree_stop", "missing_helper"])
+def test_windows_pause_stops_child_before_reuse(manager, monkeypatch, fake_process, tmp_path, fail_helper):
+    import _winapi
+    from PySide6.QtCore import QProcess
+    from PySide6.QtTest import QSignalSpy
+
+    monkeypatch.setattr(queue, "QProcess", QProcess)
+    script = (
+        "import subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+        "print('__COVE_TITLE__:\"%d\"' % child.pid, flush=True); time.sleep(10)"
+    )
+    monkeypatch.setattr(extractor, "ytdlp_command", lambda *a, **kw: [sys.executable, "-c", script])
+    tid = manager.add_url(URL, source_type="video")
+    task = manager.tasks[tid]
+    manager._launch(task)
+    proc = manager._extractor_procs[tid]
+    stopped = QSignalSpy(proc.finished)
+    child = None
+    try:
+        assert proc.waitForReadyRead(3000)
+        child = _winapi.OpenProcess(0x100001, False, int(Path(task.filename).stem))
+        assert _winapi.WaitForSingleObject(child, 0) == _winapi.WAIT_TIMEOUT
+        work = manager._extractor_work[tid].path
+        partial = work / "movie.mp4.part"
+        partial.write_bytes(b"owned")
+        title = task.filename
+        task.completed_bytes, task.total_bytes = 75, 100
+        if fail_helper:
+            monkeypatch.setenv("SystemRoot", str(tmp_path))
+        exit_states = []
+        manager.task_changed.connect(lambda _: exit_states.append(
+            (task.status, _winapi.WaitForSingleObject(child, 0))))
+        changed = QSignalSpy(manager.task_changed)
+        manager.pause(tid)
+        assert task.status == "paused" or changed.wait(2000)
+        assert stopped.count() and task.status == "paused"
+        expected = _winapi.WAIT_TIMEOUT if fail_helper else _winapi.WAIT_OBJECT_0
+        assert exit_states == [("active", _winapi.WAIT_TIMEOUT), ("paused", expected)]
+        assert (tid in manager._extractor_paused_work) == (not fail_helper)
+        assert partial.read_bytes() == b"owned"
+        # Resume through the real queue without launching another child tree.
+        monkeypatch.setattr(queue, "QProcess", fake_process)
+        _running(manager)
+        manager.resume(tid)
+        assert (manager._extractor_work[tid].path == work) == (not fail_helper)
+        assert task.filename == title and partial.read_bytes() == b"owned"
+        assert (task.completed_bytes, task.total_bytes) == (0, 0)
+        if fail_helper:
+            assert _winapi.WaitForSingleObject(child, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        if child is not None and _winapi.WaitForSingleObject(child, 0) == _winapi.WAIT_TIMEOUT:
+            _winapi.TerminateProcess(child, 1)
+            _winapi.WaitForSingleObject(child, 2000)
+        if not stopped.count() and proc.state() != QProcess.NotRunning:
+            proc.kill()
+            proc.waitForFinished(2000)
+        # The parent's finished callback still queries the child handle.
+        if child is not None:
+            _winapi.CloseHandle(child)
+
+
+def test_resume_counts_already_downloaded_video(manager, running, resumable_stop):
     task, first = running
     work = _extractor_private_path(first).parent
     (work / "movie.f395.mp4").write_bytes(b"x" * 1000)
@@ -477,7 +855,7 @@ def test_single_stream_postprocessors_never_show_merging(running, metadata):
                     "__COVE_POSTPROCESS__:MoveFiles started\n", "__COVE_POSTPROCESS__:MoveFiles finished\n"])
     for line in records:
         proc.emit_output(line)
-        assert (task.phase, main_window.task_status_label(task)) == ("", "Downloading")
+        assert main_window.task_status_label(task) == ("Downloading" if task.completed_bytes else "Preparing")
     finish(proc)
     assert task.status == "completed" and not task.phase
 
@@ -622,7 +1000,7 @@ def test_publish_failure_after_last_stream(manager, running, monkeypatch):
 
 
 @pytest.mark.parametrize("stop", ["pause", "retry", "cancel"])
-def test_progress_is_scoped_to_one_attempt(manager, running, stop):
+def test_progress_is_scoped_to_one_attempt(manager, running, stop, resumable_stop):
     task, first = running
     work = _extractor_private_path(first).parent
     first.emit_output(progress(6000, 6000, status="finished") + MERGING)
@@ -645,7 +1023,8 @@ def test_progress_is_scoped_to_one_attempt(manager, running, stop):
     if stop == "pause":
         assert _extractor_private_path(second).parent == work
     first.emit_output(progress(9999, 10000) + MERGING)
-    assert (task.completed_bytes, task.total_bytes, task.download_speed, task.phase) == (0, 0, 0, "")
+    expected = (0, 0, 0, "preparing")
+    assert (task.completed_bytes, task.total_bytes, task.download_speed, task.phase) == expected
     second.emit_output(progress(32, stream="movie.f251.webm"))
     assert (task.completed_bytes, task.total_bytes) == (32, 0)
 
@@ -692,7 +1071,7 @@ def test_retry_without_title(manager, running):
     assert Path(task.output_path).name == "video.mp4"
 
 
-def test_pause_and_relaunch(manager, running):
+def test_pause_and_relaunch(manager, running, resumable_stop):
     task, first = running
     manager.pause(task.id)
     first.emit_output(TITLE + '"Late"\n')

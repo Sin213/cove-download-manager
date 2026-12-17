@@ -588,11 +588,11 @@ MAGNET_METADATA_POLL_S = 0.5
 # trackers or the torrent's own name.
 MAGNET_WORKSPACE_PREFIX = "cove-magnet-metadata-"
 
-# Transient display phase for a magnet whose metadata aria2 is still
-# fetching. Deliberately not a database status: it lasts seconds and a
-# restart re-derives it.
+# Transient display phases, never database statuses.
 PHASE_METADATA = "metadata"
 PHASE_MERGING = "merging"
+PHASE_PAUSING = "pausing"
+PHASE_PREPARING = "preparing"
 
 # How often aria2 is asked for the state of every running transfer, in
 # seconds. Also the horizon DownloadTask extrapolates over: the two have to
@@ -855,8 +855,7 @@ class DownloadTask:
     # finished file must match. None means no size was learned; 0 is a size.
     # The account cookie is never held here: aria2 gets it from its own jar.
     expected_size: int | None = None
-    # "metadata" while aria2 is still fetching a magnet's torrent metadata.
-    # Transient by design: it is re-derived when the magnet is re-added.
+    # Transient engine activity shown while the task is active.
     phase: str = ""
     # Ephemeral display memory owned by interpolated_completed_bytes: the
     # highest count already shown, and the progress identity it belongs to.
@@ -3715,6 +3714,11 @@ class QueueManager(QObject):
         t = self.tasks.get(tid)
         if not t:
             return
+        if t.backend == "yt-dlp" and t.source_type == SOURCE_VIDEO:
+            # A refused resume ends the attempt. Retry retires its old work.
+            self._extractor_paused_work.discard(tid)
+        if t.phase == PHASE_PREPARING:
+            t.phase = ""
         # Retire pre-add work, but never lose a dispatched add's ownership.
         self._void_torrent_attempt(tid)
         if not self._add_in_flight(tid):
@@ -3753,8 +3757,10 @@ class QueueManager(QObject):
         on_stopped=None,
         *,
         video: bool = False,
+        pause_extractor: bool = False,
     ) -> None:
         completed = False
+        tree_confirmed = True
         processes = proc if isinstance(proc, tuple) else (proc,)
         remaining: list[QProcess] = []
         for candidate in processes:
@@ -3770,7 +3776,9 @@ class QueueManager(QObject):
                 self._cleanup_engine_work(work, video=True)
             else:
                 self._cleanup_engine_work(work)
-            if on_stopped is not None:
+            if pause_extractor:
+                on_stopped(tree_confirmed)
+            elif on_stopped is not None:
                 on_stopped()
 
         if not remaining:
@@ -3785,12 +3793,41 @@ class QueueManager(QObject):
             if not remaining:
                 _complete()
 
+        def _stop_windows_extractor(engine):
+            nonlocal tree_confirmed
+            tree_confirmed = False
+            pid = engine.processId()
+            root = os.environ.get("SystemRoot")
+            if not pid or not root:
+                engine.kill()
+                return
+            # Either process can exit first. Keep the helper in the stop
+            # until its outcome is known, even if the launcher is gone.
+            helper = QProcess(self)
+            remaining.append(helper)
+
+            def settled(code, *_args):
+                nonlocal tree_confirmed
+                if helper not in remaining:
+                    return
+                tree_confirmed = code == 0
+                helper.deleteLater()
+                if not tree_confirmed and engine in remaining:
+                    engine.kill()
+                _process_stopped(helper)
+
+            helper.finished.connect(settled)
+            helper.errorOccurred.connect(lambda err: settled(1) if err == QProcess.FailedToStart else None)
+            helper.start(os.path.join(root, "System32", "taskkill.exe"), ["/F", "/T", "/PID", str(pid)])
+
         for candidate in tuple(remaining):
             candidate.finished.connect(
                 lambda *_args, stopped=candidate: _process_stopped(stopped)
             )
             if candidate.state() == QProcess.NotRunning:
                 _process_stopped(candidate)
+            elif pause_extractor and sys.platform == "win32":
+                _stop_windows_extractor(candidate)
             else:
                 candidate.terminate()
 
@@ -3829,15 +3866,23 @@ class QueueManager(QObject):
             self._maybe_start_next()
 
         task = self.tasks.get(tid)
-        if task is not None:
+        if task is not None and (proc is not None or pending_proc is not None):
             task.phase = ""
             task.download_speed = 0
+        if pending_proc is not None and proc is None:
+            # The pending stop already owns the process. Detaching its work
+            # above asks that same callback to clean it instead of preserving it.
+            return
         self._stop_engine_process((proc, pending_proc), work, _retired,
                                   video=task is not None and task.source_type == SOURCE_VIDEO)
 
     def pause(self, tid: int) -> None:
         t = self.tasks.get(tid)
-        if not t or t.status not in {"active", "queued"}:
+        if not t or t.status not in {"active", "queued"} or tid in self._extractor_pause_pending:
+            return
+        if t.status == "queued" and tid in self._extractor_paused_work:
+            # A queued resume has not acquired a new writer yet.
+            self._mark_paused(tid)
             return
         proc = None
         work = None
@@ -3857,17 +3902,32 @@ class QueueManager(QObject):
             work = self._extractor_work.get(tid)
             if proc is not None and work is not None:
                 self._extractor_pause_pending[tid] = proc
+                t.phase = PHASE_PAUSING
+                self.task_changed.emit(tid)
 
-                def _paused_after_stop():
+                def _paused_after_stop(tree_confirmed):
                     if self._extractor_pause_pending.get(tid) is not proc:
                         return
-                    if tid not in self.tasks or self._extractor_work.get(tid) is not work:
-                        return
                     self._extractor_pause_pending.pop(tid, None)
-                    self._extractor_paused_work.add(tid)
+                    if self.tasks.get(tid) is not t or self._extractor_work.get(tid) is not work:
+                        if tree_confirmed:
+                            if t.source_type == SOURCE_VIDEO:
+                                self._cleanup_engine_work(work, video=True)
+                            else:
+                                self._cleanup_engine_work(work)
+                        if not self._publication_shutdown:
+                            self._maybe_start_next()
+                        return
+                    t.phase = ""
+                    if tree_confirmed:
+                        self._extractor_paused_work.add(tid)
+                    else:
+                        # The launcher alone exited. A surviving worker may
+                        # still own this directory, so never reuse or clean it.
+                        self._extractor_work.pop(tid, None)
                     self._mark_paused(tid)
 
-                self._stop_engine_process(proc, None, _paused_after_stop)
+                self._stop_engine_process(proc, None, _paused_after_stop, pause_extractor=True)
                 return
         if proc is not None or work is not None:
             # ffmpeg can't be suspended: pause kills the process and resume
@@ -4205,6 +4265,11 @@ class QueueManager(QObject):
                 # relaunch fresh — otherwise Retry leaves it stuck "queued".
                 self._spawn(self.rpc.remove, t.gid, on_fail=lambda *_: None)
                 t.gid = None
+            if t.status == "error" and t.source_type == SOURCE_VIDEO:
+                t.filename = "video.mp4"
+            if t.backend == "yt-dlp":
+                t.completed_bytes = t.total_bytes = 0
+                t.reset_display_progress()
             t.status = "queued"
             t.error = None
             self._persist(t)
@@ -4449,6 +4514,7 @@ class QueueManager(QObject):
         self._void_torrent_attempt(tid)
         self._removing.pop(tid, None)
         self._pending_launch.pop(tid, None)
+        self._extractor_paused_work.discard(tid)
         self.tasks.pop(tid, None)
         self._cmd_gen.pop(tid, None)
         self._desired_paused.pop(tid, None)
@@ -4917,7 +4983,7 @@ class QueueManager(QObject):
             t = self.tasks.get(tid)
             if t and t.status == "paused":
                 self.resume(tid)
-        self._auto_paused.clear()
+        self._auto_paused.intersection_update(self._extractor_pause_pending)
         self._maybe_start_next()
 
     def stop_queue(self) -> None:
@@ -4954,7 +5020,7 @@ class QueueManager(QObject):
                 t = self.tasks.get(tid)
                 if t and t.status == "paused":
                     self.resume(tid)
-            self._auto_paused.clear()
+            self._auto_paused.intersection_update(self._extractor_pause_pending)
             if self._running:
                 self._maybe_start_next()
         else:
@@ -4962,20 +5028,14 @@ class QueueManager(QObject):
             self._pause_everything()
 
     def _pause_everything(self) -> None:
-        """Queue-wide pause: terminate ffmpeg/yt-dlp processes and pause all
-        aria2 downloads. Active tasks are marked paused even if the pause_all
-        RPC fails - the video processes are already gone by then, so leaving
-        their tasks "active" would persist a state that cannot resume."""
+        """Extractors settle on their own exit, independently of aria2's pause_all."""
         for tid in set(self._hls_procs) | set(self._hls_work):
             self._retire_hls_run(tid)
-        for tid in set(self._extractor_procs) | set(self._extractor_work):
-            self._retire_extractor_run(tid)
+        for tid in list(self._extractor_procs):
+            self.pause(tid)
         self._hls_duration.clear()
         self._hls_stderr.clear()
         self._hls_line_buffer.clear()
-        self._extractor_output.clear()
-        self._extractor_final_path.clear()
-        self._extractor_line_buffer.clear()
 
         epoch = self._queue_epoch
 
@@ -5365,7 +5425,27 @@ class QueueManager(QObject):
         proc.errorOccurred.connect(on_error)
         proc.start(cmd[0], cmd[1:])
 
+    def _reusable_extractor_work(self, t: DownloadTask) -> WorkDirectory | None:
+        candidate = self._extractor_work.get(t.id)
+        if candidate is None or t.id not in self._extractor_paused_work:
+            return None
+        try:
+            work_info = candidate.path.lstat()
+            destination_info = candidate.destination.stat()
+            if (stat.S_ISDIR(work_info.st_mode)
+                    and stat.S_ISDIR(destination_info.st_mode)
+                    and (work_info.st_dev, work_info.st_ino) == (candidate.device, candidate.inode)
+                    and (destination_info.st_dev, destination_info.st_ino)
+                    == (candidate.destination_device, candidate.destination_inode)
+                    and os.path.realpath(t.out_dir) == str(candidate.destination)):
+                return candidate
+        except OSError:
+            pass
+        return None
+
     def _launch_extractor(self, t: DownloadTask) -> None:
+        if t.id in self._extractor_procs or t.id in self._extractor_pause_pending:
+            return
         try:
             source_address = self._media_engine_source_address(t)
         except netiface.NetworkInterfaceUnavailable as exc:
@@ -5402,37 +5482,15 @@ class QueueManager(QObject):
 
         video = t.source_type == SOURCE_VIDEO
         use_media_suffix = video or _is_media_page_url(t.url)
-        if video:
-            t.filename = "video.mp4"
         requested = t.filename or "video.mp4"
         try:
             requested = validate_public_filename(requested)
         except OutputPathError as exc:
             self._fail_task(t.id, f"Could not prepare private output directory: {exc}")
             return
-        run_work = None
-        if t.id in self._extractor_paused_work:
-            candidate = self._extractor_work.get(t.id)
-            try:
-                work_info = candidate.path.lstat() if candidate else None
-                destination_info = candidate.destination.stat() if candidate else None
-                requested_destination = os.path.realpath(t.out_dir)
-                reusable = bool(
-                    candidate
-                    and work_info
-                    and destination_info
-                    and stat.S_ISDIR(work_info.st_mode)
-                    and stat.S_ISDIR(destination_info.st_mode)
-                    and (work_info.st_dev, work_info.st_ino) == (candidate.device, candidate.inode)
-                    and (destination_info.st_dev, destination_info.st_ino)
-                    == (candidate.destination_device, candidate.destination_inode)
-                    and requested_destination == str(candidate.destination)
-                )
-            except OSError:
-                reusable = False
-            self._extractor_paused_work.discard(t.id)
-            if reusable:
-                run_work = candidate
+        # Recheck ownership at the point of use after the launch gates.
+        run_work = self._reusable_extractor_work(t)
+        self._extractor_paused_work.discard(t.id)
 
         if run_work is None:
             self._retire_extractor_run(t.id)
@@ -5519,8 +5577,7 @@ class QueueManager(QObject):
                     return
                 streams[name] = (count, size, bool(exact))
                 done, known_total = next_done, next_total
-                if t.phase == PHASE_MERGING:
-                    t.phase = ""
+                t.phase = ""
                 t.download_speed = info["speed_bps"]
             # before_dl can report only the audio size when video uses HLS.
             # Use it as a lower bound only once every seen stream has an exact size.
@@ -5703,6 +5760,8 @@ class QueueManager(QObject):
         proc.start(cmd[0], cmd[1:])
 
     def _launch(self, t: DownloadTask) -> None:
+        if t.id in self._extractor_procs or t.id in self._extractor_pause_pending:
+            return
         if not self._gofile_live(t):
             return
         if self._aria2_admission != "open" and self._aria2_bound(t):
@@ -5716,6 +5775,8 @@ class QueueManager(QObject):
             or self._add_in_flight(t.id)
         ):
             return
+        if t.status == "error" and t.source_type == SOURCE_VIDEO:
+            t.filename = "video.mp4"
         t.status = "active"
         t.error = None
         # Every fresh attempt - a retry, a force-start, a resume that has to
@@ -5734,7 +5795,7 @@ class QueueManager(QObject):
         # poll corrects the count inside one poll period.
         if t.backend == "yt-dlp":
             t.total_bytes = 0
-            t.phase = ""
+            t.phase = PHASE_PREPARING
         if t.backend in ("ffmpeg", "yt-dlp"):
             t.completed_bytes = 0
             t.download_speed = 0
@@ -5751,6 +5812,8 @@ class QueueManager(QObject):
             self._persist(t)
         except Exception:
             # Nothing was dispatched yet: keep the row queued, without a phantom active slot.
+            if t.phase == PHASE_PREPARING:
+                t.phase = ""
             t.status = "queued"
             self.task_changed.emit(t.id)
             raise
@@ -6196,6 +6259,12 @@ class QueueManager(QObject):
         t.status = "paused"
         self._persist(t)
         self.task_changed.emit(tid)
+        if t.backend == "yt-dlp":
+            if self._publication_shutdown:
+                return
+            if tid in self._auto_paused and self._running and self._scheduler_allows:
+                self._auto_paused.discard(tid)
+                return self.resume(tid)
         self._maybe_start_next()
 
     def _mark_all_active_paused(self) -> None:
@@ -6204,7 +6273,8 @@ class QueueManager(QObject):
             # pause_all itself, so recording it as paused would describe a
             # backend state nothing ever asked for. If the removal is refused,
             # _restore_removal asserts its state explicitly instead.
-            if t.id in self._removing:
+            if (t.id in self._removing or t.id in self._extractor_pause_pending
+                    or t.id in self._extractor_procs):
                 continue
             if t.status == "active":
                 t.status = "paused"

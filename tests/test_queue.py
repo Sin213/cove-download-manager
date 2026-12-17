@@ -3453,6 +3453,9 @@ class _FakeQProcess:
     def setProcessEnvironment(self, environment):
         self.environment = environment
 
+    def processId(self):
+        return 0
+
     def state(self):
         if self.finish_on_state_check:
             self.finish_on_state_check = False
@@ -4348,8 +4351,9 @@ def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_p
 
 
 def test_fake_extractor_pause_preserves_and_resume_reuses_private_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, paused_proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4457,6 +4461,7 @@ def test_fake_extractor_pause_stop_setup_race_completes_exactly_once(
 def test_fake_extractor_pause_kill_fallback_completes(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     callbacks = []
     monkeypatch.setattr(queue_module.QTimer, "singleShot", lambda _ms, cb: callbacks.append(cb))
     queue, _rpc, _db_path = queue_env()
@@ -4483,6 +4488,7 @@ def test_fake_extractor_pause_kill_fallback_completes(
 def test_fake_extractor_remove_during_pause_owns_process_until_stopped(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4522,8 +4528,9 @@ def test_fake_extractor_remove_during_pause_owns_process_until_stopped(
 
 
 def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, rpc, _db_path = queue_env()
     rpc.pause_all = lambda: None
     _sync_spawn(queue)
@@ -4537,11 +4544,12 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
     queue.pause(task.id)
     queue.stop_queue()
 
-    assert task.status == "paused"
+    assert task.status == "active" and task.phase == "pausing"
     assert queue._extractor_pause_pending[task.id] is old_proc
     queue.start_queue()
 
-    assert task.status == "queued"
+    assert task.status == "active" and task.phase == "pausing"
+    assert old_proc.terminate_calls == 1
     assert fake_process.instances == [old_proc]
     assert old_proc.state() == fake_process.Running
 
@@ -4550,6 +4558,7 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
     new_proc = fake_process.instances[-1]
     new_work = _extractor_private_path(new_proc).parent
     assert new_proc is not old_proc
+    assert new_work == old_work
     assert task.status == "active"
     assert queue._extractor_procs[task.id] is new_proc
 
@@ -4586,8 +4595,9 @@ def test_retire_extractor_deduplicates_active_and_pending_process(
 
 
 def test_fake_extractor_removal_while_paused_cleans_preserved_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4628,8 +4638,9 @@ def test_fake_extractor_active_removal_and_terminal_failure_clean_work(
 
 
 def test_fake_extractor_repeated_pause_resume_reuses_one_work_directory(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
