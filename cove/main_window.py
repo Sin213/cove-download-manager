@@ -2330,7 +2330,7 @@ class MainWindow(QMainWindow):
     # ---- actions --------------------------------------------------------
 
     def _download_video(self) -> None:
-        dlg = AddVideoDialog(self)
+        dlg = AddVideoDialog(self, lookup_plan=self.queue.video_lookup_plan)
         if dlg.exec() != AddVideoDialog.Accepted:
             return
         url = dlg.get_url()
@@ -2338,7 +2338,10 @@ class MainWindow(QMainWindow):
         match = self.queue.find_duplicate(url, source_type=SOURCE_VIDEO)
         if match and not self._confirm_duplicate(match, dedup.safe_label(cand)):
             return
-        self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO)
+        # Auto is the absence of a choice, so it adds the same request as before.
+        height = dlg.get_video_height()
+        options = {"video_height": height} if height else {}
+        self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO, **options)
 
     def _add_download(self) -> None:
         dlg = AddDownloadDialog(self.settings, self)

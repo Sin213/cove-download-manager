@@ -11551,8 +11551,8 @@ def test_s08b1_database_untouched(queue_env, tmp_path, monkeypatch, legacy_cooki
         for cookie in _S08B1_SHAPES:
             _row(conn, cookies=cookie, created_at=1234.5)
     before = _s08b1_database_snapshot(path)
-    assert before[1] == (8,)
-    assert len(db._MIGRATIONS) == 8
+    assert before[1] == (9,)
+    assert len(db._MIGRATIONS) == 9
     traced = []
     original_connect = sqlite3.connect
 

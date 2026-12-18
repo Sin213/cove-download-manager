@@ -1482,6 +1482,7 @@ def test_dialog(monkeypatch):
 def test_video_button_duplicate_and_cancel(monkeypatch):
     dialog = Mock(Accepted=1)
     dialog.return_value.get_url.return_value = URL
+    dialog.return_value.get_video_height.return_value = 0
     monkeypatch.setattr(main_window, "AddVideoDialog", dialog, raising=False)
     window = Mock()
     window._download_video = lambda: main_window.MainWindow._download_video(window)

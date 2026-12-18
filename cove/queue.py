@@ -187,6 +187,20 @@ SOURCE_GOFILE_BROWSER = "gofile_browser"
 SOURCE_TYPES = (SOURCE_PLAIN, SOURCE_VIDEO, SOURCE_TORRENT, SOURCE_TORRENT_FILE, SOURCE_DEBRID_FILE,
                 SOURCE_GOFILE_FILE, SOURCE_GOFILE_BROWSER)
 
+VIDEO_QUALITY_UNREADABLE = (
+    "The saved video resolution for this download could not be read, so it was not started. "
+    "Add the video again to choose a resolution."
+)
+
+
+def _checked_video_height(value) -> int:
+    """A chosen pixel height, or 0 for Auto. Anything else is refused, never rounded."""
+    from .extractor import MAX_VIDEO_HEIGHT, MIN_VIDEO_HEIGHT
+
+    if type(value) is not int or not (value == 0 or MIN_VIDEO_HEIGHT <= value <= MAX_VIDEO_HEIGHT):
+        raise ValueError("Invalid video height")
+    return value
+
 
 @dataclass(frozen=True)
 class PreparedDownload:
@@ -225,10 +239,14 @@ class PreparedDownload:
     # None is the absence of a choice and means every file, which is what
     # every non-torrent request and every pre-selection torrent carries.
     selected_files: Optional[tuple[int, ...]] = None
+    # Resolution chosen in the video dialog; 0 is Auto. Separate from
+    # source_type because a pasted YouTube link is also a video task.
+    video_height: int = 0
 
     def __post_init__(self) -> None:
         if type(self.browser_cookies_seen) is not bool:
             raise TypeError("browser_cookies_seen must be a bool")
+        _checked_video_height(self.video_height)
 
 
 class _P2PConsentGrant:
@@ -777,7 +795,20 @@ def _task_from_persisted_row(row) -> "DownloadTask":
         debrid_route=_row_get(row, "debrid_route", "") or "",
         debrid_item_id=_row_get(row, "debrid_item_id", "") or "",
         debrid_file_id=_row_get(row, "debrid_file_id", "") or "",
+        video_height=_stored_video_height(row),
     )
+
+
+def _stored_video_height(row) -> int:
+    value = _row_get(row, "video_height", 0)
+    try:
+        return _checked_video_height(value)
+    except ValueError:
+        raise VideoQualityUnreadable from None
+
+
+class VideoQualityUnreadable(Exception):
+    """A saved resolution that cannot be read; Auto must not be guessed instead."""
 
 
 @dataclass
@@ -843,6 +874,9 @@ class DownloadTask:
     #                   for an ordinary hoster row.
     debrid_item_id: str = ""
     debrid_file_id: str = ""
+    # Pixel height the user chose for a video download; 0 is Auto. Persisted
+    # by the v9 schema and never changed after the task is created.
+    video_height: int = 0
     # Transient debrid state, deliberately absent from the 'downloads'
     # table and from _task_from_persisted_row. `resolved_url` is a
     # short-lived secret on the provider's delivery node: it is handed to
@@ -1185,9 +1219,13 @@ class QueueManager(QObject):
                 "SELECT * FROM downloads WHERE status IN ('queued','active','paused')"
             ).fetchall()
         unreadable: list[int] = []
+        unreadable_quality: list[int] = []
         for row in rows:
             try:
                 t = _task_from_persisted_row(row)
+            except VideoQualityUnreadable:
+                unreadable_quality.append(row["id"])
+                continue
             except TorrentError:
                 # The row says some files were chosen but no longer says
                 # which. Restoring it would have to guess, and the only
@@ -1215,6 +1253,14 @@ class QueueManager(QObject):
             # The stored value may be arbitrary bytes from a damaged file;
             # only the row id, which Cove issued itself, is recorded.
             self._diag("queue", "selection_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_quality:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (VIDEO_QUALITY_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "video_quality_unreadable", "ERROR", task_id=tid)
 
     # aria2 download status -> Cove task status. "waiting" is omitted on
     # purpose: a waiting download has a gid but isn't polled by _poll_active,
@@ -1604,6 +1650,7 @@ class QueueManager(QObject):
         debrid_route: str = "",
         intake: str = "unknown",
         selected_files=None,
+        video_height: int = 0,
     ) -> Optional[int]:
         """Add one URL to the queue.
 
@@ -1636,6 +1683,7 @@ class QueueManager(QObject):
             debrid_route=debrid_route,
             intake=intake,
             selected_files=selected_files,
+            video_height=video_height,
         )
         if prepared is None:
             return None
@@ -1659,6 +1707,7 @@ class QueueManager(QObject):
         debrid_route: str = "",
         intake: str = "unknown",
         selected_files=None,
+        video_height: int = 0,
     ) -> Optional[PreparedDownload]:
         """Classify one URL and compute its task specification.
 
@@ -1699,6 +1748,16 @@ class QueueManager(QObject):
             self.error.emit(str(exc))
             return None
         dedicated_video = source_type == SOURCE_VIDEO
+        try:
+            video_height = _checked_video_height(video_height)
+        except ValueError:
+            self.error.emit("Choose a valid video resolution.")
+            return None
+        if video_height and not dedicated_video:
+            # Only the video dialog offers a resolution. Dropping it would
+            # download something other than what was asked for.
+            self.error.emit("A video resolution can only be chosen for a video download.")
+            return None
         if dedicated_video:
             from .extractor import is_single_http_url
             if not is_single_http_url(url):
@@ -1820,6 +1879,7 @@ class QueueManager(QObject):
             debrid_route=debrid_route,
             intake=intake,
             selected_files=selection,
+            video_height=video_height,
         )
 
     def commit_prepared(
@@ -1852,6 +1912,7 @@ class QueueManager(QObject):
             torrent_path=prepared.torrent_path,
             selected_files=prepared.selected_files,
             debrid_route=prepared.debrid_route,
+            video_height=prepared.video_height,
         )
         t.browser_cookies_seen = prepared.browser_cookies_seen
         with db.connect() as conn:
@@ -1862,8 +1923,8 @@ class QueueManager(QObject):
                      created_at, category, backend, filename,
                      referrer, user_agent,
                      source_type, info_hash, torrent_name, torrent_path,
-                     selected_files, debrid_route)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     selected_files, debrid_route, video_height)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     prepared.url,
@@ -1883,6 +1944,7 @@ class QueueManager(QObject):
                     prepared.torrent_path,
                     torrent.serialize_file_selection(prepared.selected_files),
                     prepared.debrid_route,
+                    prepared.video_height,
                 ),
             )
             t.id = cur.lastrowid
@@ -5282,6 +5344,24 @@ class QueueManager(QObject):
             )
         return address
 
+    def video_lookup_plan(self, url: str) -> tuple[str, str]:
+        """Engine and bound source address for one video info lookup.
+
+        A lookup is network traffic like the download it precedes, so it passes
+        the same named-interface policy. A refusal is final: there is no
+        unbound fallback, and a lookup that is refused leaves Auto unaffected.
+        """
+        from .extractor import VideoInfoUnavailable, resolve_ytdlp
+
+        executable = resolve_ytdlp()
+        if not executable:
+            raise VideoInfoUnavailable("yt-dlp is required to get video info.")
+        probe = DownloadTask(id=-1, url=url, out_dir="", backend="yt-dlp", source_type=SOURCE_VIDEO)
+        try:
+            return executable, self._media_engine_source_address(probe)
+        except netiface.NetworkInterfaceUnavailable as exc:
+            raise VideoInfoUnavailable(str(exc)) from None
+
     def _launch_hls(self, t: DownloadTask) -> None:
         try:
             self._media_engine_source_address(t)
@@ -5513,6 +5593,7 @@ class QueueManager(QObject):
             cookies="" if video else t.cookies,
             referrer=t.referrer,
             user_agent=t.user_agent,
+            **({"height": t.video_height} if t.video_height else {}),
         )
 
         proc = QProcess(self)
@@ -5702,7 +5783,12 @@ class QueueManager(QObject):
                         'Update yt-dlp or select "Any interface" under Settings → BitTorrent.'
                     )
                 else:
-                    if video:
+                    if video and t.video_height and "Requested format is not available" in output:
+                        t.error = (
+                            f"The selected {t.video_height}p resolution is not available for this "
+                            "video right now. Add it again to choose another resolution, or use Auto."
+                        )
+                    elif video:
                         t.error = (
                             "No downloadable video was found at this address." if unsupported else
                             f"The video could not be downloaded (yt-dlp exit code {exit_code}). "

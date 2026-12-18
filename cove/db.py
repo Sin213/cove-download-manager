@@ -175,6 +175,12 @@ _MIGRATIONS = [
         "ALTER TABLE downloads ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE downloads ADD COLUMN output_path TEXT NOT NULL DEFAULT ''",
     ],
+    # v8 -> v9: the video resolution a user chose, as a pixel height. Additive;
+    # 0 means Auto, which every existing row keeps, so legacy downloads behave
+    # exactly as before.
+    [
+        "ALTER TABLE downloads ADD COLUMN video_height INTEGER NOT NULL DEFAULT 0",
+    ],
 ]
 
 
