@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from PySide6.QtCore import QCoreApplication, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, Signal, Slot
 
-from . import db, debrid, dedup, diagnostics, gofile, netiface, torrent
+from . import db, debrid, dedup, diagnostics, extractor_group, gofile, netiface, torrent
 from .aria2 import Aria2Error, Aria2RPC, Aria2RpcError, bittorrent_enabled, generate_gid
 from .config import MAX_CONNECTIONS_PER_SERVER, Settings
 from .debrid import DebridError
@@ -45,6 +45,18 @@ from .output_paths import (
 from .torrent import TorrentError
 
 URL_RE = re.compile(r"https?://\S+|ftp://\S+|magnet:\?\S+", re.IGNORECASE)
+# How long a stopped extractor run may take to leave nothing alive, and how
+# long quit waits for the same. Past either, termination is unconfirmed.
+_EXTRACTOR_STOP_SECONDS = 5
+_EXTRACTOR_SHUTDOWN_SECONDS = 3
+_EXTRACTOR_UNSETTLED_MESSAGE = (
+    "The download ended while parts of it were still running, so Cove kept its files "
+    "and published nothing. Add it again to retry."
+)
+_EXTRACTOR_ISOLATION_MESSAGE = (
+    "Cove cannot start video downloads in a process group of its own on this system, "
+    "so it cannot stop them safely. Install util-linux (setsid) or update PySide6."
+)
 _MEDIA_URL_UNSUPPORTED_MESSAGE = (
     "Only standard YouTube video page addresses can be downloaded through a specific network interface. "
     'Select "Any interface" under Settings → BitTorrent, or use another source.'
@@ -1144,6 +1156,9 @@ class QueueManager(QObject):
         self._extractor_paused_work: set[int] = set()
         self._extractor_final_path: dict[int, str] = {}
         self._extractor_line_buffer: dict[int, str] = {}
+        # Linux: every extractor run still owned, until its group is settled.
+        self._extractor_groups: dict[QProcess, extractor_group.RunGroup] = {}
+        self._extractor_shutdown = False
         # Tasks with a tellStatus outstanding. See _poll_active.
         self._polling: set[int] = set()
         self._poll = QTimer(self)
@@ -1160,6 +1175,8 @@ class QueueManager(QObject):
         self._load_persisted()
         app = QCoreApplication.instance()
         if app is not None:
+            # First: no writer may outlive Cove, however long publication drains.
+            app.aboutToQuit.connect(self.stop_extractors_for_shutdown)
             app.aboutToQuit.connect(self._drain_publications)
 
     def _clear_legacy_cookies(self):
@@ -3810,6 +3827,45 @@ class QueueManager(QObject):
             self._diag("extractor.publish", "work_cleanup", "INFO",
                        task_id=task_id, result="success")
 
+    def _group_settled(self, proc, group, on_settled) -> None:
+        """Call on_settled(confirmed) once the run's process group is settled.
+
+        One settlement per group, shared by every waiter (stop, cancel, natural
+        exit). Confirmed only when the launcher exited AND the group was then
+        seen empty. A deadline or an undecidable group settles as unconfirmed,
+        which finishes the queue operation but keeps the ownership record: only
+        a confirmation (here) or the launcher's own exit finding the group empty
+        (launcher_ended) releases it. Only the group is polled, never a Qt object.
+        """
+        if group.verdict is not None:
+            on_settled(group.verdict)
+            return
+        group.waiters.append(on_settled)
+        if group.polling:
+            return
+        group.polling = True
+        deadline = time.monotonic() + _EXTRACTOR_STOP_SECONDS
+
+        def finish(confirmed: bool) -> None:
+            group.verdict = confirmed
+            group.polling = False
+            if confirmed:
+                self._extractor_groups.pop(proc, None)
+            waiters, group.waiters = group.waiters, []
+            for waiter in waiters:
+                waiter(group.verdict)
+
+        def poll() -> None:
+            state = group.probe()
+            if state is True:
+                finish(True)
+            elif state is None or time.monotonic() >= deadline:
+                finish(False)
+            else:
+                QTimer.singleShot(25, poll)
+
+        poll()
+
     def _stop_engine_process(
         self,
         proc: QProcess | tuple[QProcess | None, ...] | None,
@@ -3832,7 +3888,11 @@ class QueueManager(QObject):
             if completed:
                 return
             completed = True
-            if video:
+            if not tree_confirmed:
+                # A writer may still own this directory: never clean it.
+                self._diag("extractor", "stop_unconfirmed", "WARNING",
+                           work_kept=work is not None)
+            elif video:
                 self._cleanup_engine_work(work, video=True)
             else:
                 self._cleanup_engine_work(work)
@@ -3880,7 +3940,33 @@ class QueueManager(QObject):
             helper.errorOccurred.connect(lambda err: settled(1) if err == QProcess.FailedToStart else None)
             helper.start(os.path.join(root, "System32", "taskkill.exe"), ["/F", "/T", "/PID", str(pid)])
 
+        group_stops: list[QProcess] = []
+
+        def _stop_group(engine, group) -> None:
+            # Linux: the run leads a process group of its own. The group, not
+            # the launcher, must be gone before anything may reuse or clean
+            # its directory, and every waiter shares one verdict.
+            nonlocal tree_confirmed
+            group_stops.append(engine)
+            group.note_state(engine)
+            if not group.kill(engine):
+                tree_confirmed = False
+
+            def settle(confirmed: bool) -> None:
+                nonlocal tree_confirmed
+                if engine not in remaining:
+                    return
+                if not confirmed:
+                    tree_confirmed = False
+                _process_stopped(engine)
+
+            self._group_settled(engine, group, settle)
+
         for candidate in tuple(remaining):
+            group = self._extractor_groups.get(candidate)
+            if group is not None:
+                _stop_group(candidate, group)
+                continue
             candidate.finished.connect(
                 lambda *_args, stopped=candidate: _process_stopped(stopped)
             )
@@ -3893,6 +3979,8 @@ class QueueManager(QObject):
 
         def _force_kill() -> None:
             for candidate in tuple(remaining):
+                if any(candidate is stop for stop in group_stops):
+                    continue  # the group settlement alone completes (and bounds) its stop
                 try:
                     if candidate.state() != QProcess.NotRunning:
                         candidate.kill()
@@ -3935,6 +4023,43 @@ class QueueManager(QObject):
             return
         self._stop_engine_process((proc, pending_proc), work, _retired,
                                   video=task is not None and task.source_type == SOURCE_VIDEO)
+
+    @Slot()
+    def stop_extractors_for_shutdown(self) -> None:
+        """Quit: no extractor run may keep writing once Cove has gone.
+
+        Covers every run still owned: starting, running, pausing or being
+        cancelled. Handlers are detached first, because a callback into a
+        torn-down queue would touch deleted Qt objects.
+        """
+        self._extractor_shutdown = True
+        deadline = time.monotonic() + _EXTRACTOR_SHUTDOWN_SECONDS
+        unconfirmed = 0
+        for proc, group in list(self._extractor_groups.items()):
+            group.waiters.clear()  # nothing may act on a settlement once quit has begun
+            try:
+                for notify in (proc.readyReadStandardOutput, proc.finished, proc.errorOccurred):
+                    try:
+                        notify.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+            except RuntimeError:
+                pass  # the Qt object is already gone
+            group.note_state(proc)
+            if not group.exited:  # still unreaped, so its identity is still ours to signal
+                group.kill(proc)
+                try:
+                    proc.waitForFinished(max(1, int((deadline - time.monotonic()) * 1000)))
+                except RuntimeError:
+                    pass
+                group.note_state(proc)
+            while group.probe() is False and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if group.probe() is not True:
+                unconfirmed += 1
+        self._extractor_groups.clear()
+        if unconfirmed:
+            self._diag("extractor", "shutdown_unconfirmed", "WARNING", runs=unconfirmed)
 
     def pause(self, tid: int) -> None:
         t = self.tasks.get(tid)
@@ -5522,7 +5647,8 @@ class QueueManager(QObject):
         return None
 
     def _launch_extractor(self, t: DownloadTask) -> None:
-        if t.id in self._extractor_procs or t.id in self._extractor_pause_pending:
+        if (t.id in self._extractor_procs or t.id in self._extractor_pause_pending
+                or self._extractor_shutdown):
             return
         try:
             source_address = self._media_engine_source_address(t)
@@ -5566,6 +5692,11 @@ class QueueManager(QObject):
         except OutputPathError as exc:
             self._fail_task(t.id, f"Could not prepare private output directory: {exc}")
             return
+        isolated = sys.platform.startswith("linux")
+        if isolated and not extractor_group.isolation_available():
+            self._diag_task_failed(t, "extractor_isolation_unavailable")
+            self._fail_task(t.id, _EXTRACTOR_ISOLATION_MESSAGE)
+            return
         # Recheck ownership at the point of use after the launch gates.
         run_work = self._reusable_extractor_work(t)
         self._extractor_paused_work.discard(t.id)
@@ -5599,6 +5730,18 @@ class QueueManager(QObject):
         proc = QProcess(self)
         proc.setProcessEnvironment(environment)
         proc.setProcessChannelMode(QProcess.MergedChannels)
+        program, arguments = cmd[0], cmd[1:]
+        if isolated:
+            try:
+                program, arguments = extractor_group.isolate(proc, program, arguments)
+            except extractor_group.IsolationUnavailable:
+                proc.deleteLater()
+                self._extractor_work.pop(t.id, None)
+                self._cleanup_engine_work(run_work, video=video)
+                self._diag_task_failed(t, "extractor_isolation_unavailable")
+                self._fail_task(t.id, _EXTRACTOR_ISOLATION_MESSAGE)
+                return
+        group = extractor_group.RunGroup() if isolated else None
         self._extractor_procs[t.id] = proc
         self._extractor_output[t.id] = ""
         self._extractor_work[t.id] = run_work
@@ -5714,6 +5857,16 @@ class QueueManager(QObject):
                 consume_line(pending)
                 if self._extractor_procs.get(t.id) is not proc:
                     return
+            if proc in self._extractor_groups:
+                # The launcher is gone but its group is still owned (not yet seen empty): a
+                # writer may remain. Decide nothing about the directory until it is settled.
+                self._group_settled(proc, group, lambda confirmed: conclude(exit_code, confirmed))
+                return
+            conclude(exit_code, True)
+
+        def conclude(exit_code, confirmed):
+            if self._extractor_procs.get(t.id) is not proc:
+                return  # a stop took over while the group settled
             proc.deleteLater()
             self._extractor_procs.pop(t.id, None)
             self._extractor_pause_pending.pop(t.id, None)
@@ -5722,9 +5875,17 @@ class QueueManager(QObject):
             reported = self._extractor_final_path.pop(t.id, "")
             work = self._extractor_work.pop(t.id, None) or run_work
             if t.id not in self.tasks:
-                self._cleanup_engine_work(work, video=video)
+                if confirmed:
+                    self._cleanup_engine_work(work, video=video)
                 return
-            if exit_code == 0:
+            if not confirmed:
+                # A writer may still own the directory: keep it, publish nothing, say so.
+                self._diag("extractor", "run_unsettled", "WARNING", task_id=t.id)
+                self._diag_task_failed(t, "extractor_unsettled")
+                t.status = "error"
+                t.error = _EXTRACTOR_UNSETTLED_MESSAGE
+                t.finished_at = time.time()
+            elif exit_code == 0:
                 self._diag("extractor.publish", "publish_begin", "INFO",
                            task_id=t.id, engine="yt-dlp",
                            reported=bool(reported) or invalid_final_report)
@@ -5838,10 +5999,30 @@ class QueueManager(QObject):
             self.task_changed.emit(t.id)
             self._maybe_start_next()
 
+        if group is not None:
+            def launcher_ended(*_args) -> None:
+                # Fact 2: the launcher is reaped. If its group is already empty nothing is
+                # left to own; otherwise the record stays for a later settlement or quit.
+                group.exited = True
+                if group.probe() is True:
+                    self._extractor_groups.pop(proc, None)
+
+            def launch_failed(err) -> None:
+                # Qt's own report that the program never ran: nothing was ever in the group.
+                if err == QProcess.FailedToStart:
+                    group.exited = group.empty = True
+                    self._extractor_groups.pop(proc, None)
+
+            proc.finished.connect(launcher_ended)
+            proc.errorOccurred.connect(launch_failed)
         proc.readyReadStandardOutput.connect(on_read)
         proc.finished.connect(on_finished)
         proc.errorOccurred.connect(on_error)
-        proc.start(cmd[0], cmd[1:])
+        proc.start(program, arguments)
+        if group is not None:
+            group.adopt(proc)
+            if group.pgid and not group.empty:  # no PID, or already reported FailedToStart: nothing to own
+                self._extractor_groups[proc] = group
 
     def _launch(self, t: DownloadTask) -> None:
         if t.id in self._extractor_procs or t.id in self._extractor_pause_pending:
