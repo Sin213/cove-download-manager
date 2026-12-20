@@ -19,9 +19,9 @@ def test_ffmpeg_prefers_appdir_and_uses_bare_command_with_path_fallback(tmp_path
     assert ffmpeg_command(*args)[0] == str(bundled_tool)
 
     bundled_tool.unlink()
-    assert resolve_ffmpeg() == str(host_tool)
+    assert os.path.normcase(resolve_ffmpeg()) == os.path.normcase(str(host_tool))  # which() spells .EXE on Windows
     monkeypatch.delenv("APPDIR")
-    assert resolve_ffmpeg() == str(host_tool)
+    assert os.path.normcase(resolve_ffmpeg()) == os.path.normcase(str(host_tool))
     assert ffmpeg_command(*args)[0] == "ffmpeg"
 
 

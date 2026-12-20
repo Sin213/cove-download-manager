@@ -306,6 +306,13 @@ def queue_env(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: original_connect(path))
     # Keep the debrid host-domain cache out of the real data directory.
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    import sys as _sys
+    if not _sys.platform.startswith("linux"):
+        # Tests that mock a Linux platform exercise queue policy with fake processes. Whether
+        # the host can start a session leader (Qt 6.6+ or setsid) must not decide that, and a
+        # Windows host has neither.
+        monkeypatch.setattr(queue_module.extractor_group, "isolation_available", lambda: True)
+        monkeypatch.setattr(queue_module.extractor_group, "isolate", lambda _proc, program, args: (program, list(args)))
 
     def _build(**settings_kwargs):
         settings = Settings(
@@ -12883,12 +12890,16 @@ def _pid_alive(pid):
         return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
 
 
-_REAL_KILLPG = os.killpg  # tests patch os.killpg; cleanup must not depend on that
+_REAL_KILLPG = getattr(os, "killpg", None)  # tests patch os.killpg; cleanup must not depend on that (absent on Windows)
 
 
 @pytest.fixture
 def group_process(monkeypatch):
     import signal as _signal
+    import sys as _sys
+
+    if not _sys.platform.startswith("linux"):
+        pytest.skip("real process groups need a Linux host")
 
     _GroupFakeQProcess.instances = []
     _GroupFakeQProcess.popens = []
