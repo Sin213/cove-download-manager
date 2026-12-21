@@ -580,7 +580,7 @@ def test_s04_fresh_db_private_before_sqlite(tmp_path, monkeypatch, mask, operati
     with closing(original_connect(path)) as conn:
         if operation == "init":
             assert conn.execute("SELECT name FROM sqlite_master WHERE name='downloads'").fetchone()
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
     assert observed == [(0o700, 0o600)], "permissions must precede SQLite's first open"
     assert stat.S_IMODE(data_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -636,7 +636,7 @@ def test_s04_permission_migration_keeps_schema_and_pragmas(tmp_path, monkeypatch
         path.chmod(0o644)
     db.init(path)
     with db.connect(path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
     with closing(sqlite3.connect(path)) as conn:
         assert _s04_snapshot(conn) == before
 
@@ -659,12 +659,12 @@ def test_v7_upgrade_adds_exactly_two_empty_ownership_columns(tmp_path):
     db.init(path)
     with db.connect(path) as conn:
         after = {r["name"] for r in conn.execute("PRAGMA table_info(downloads)")}
-        # The v9 video_height column is also applied on the way to the latest schema.
-        assert after - before - {"video_height"} == {"work_dir", "output_path"}
+        # The later video_height and video_container columns are also applied on the way to the latest schema.
+        assert after - before - {"video_height", "video_container"} == {"work_dir", "output_path"}
         row = conn.execute("SELECT * FROM downloads").fetchone()
         assert row["filename"] == "legacy.zip"
         assert row["work_dir"] == row["output_path"] == ""
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
 
 
 def test_fresh_db_ownership_columns_round_trip(tmp_path):
@@ -680,7 +680,7 @@ def test_fresh_db_ownership_columns_round_trip(tmp_path):
     with db.connect(path) as conn:
         row = conn.execute("SELECT work_dir,output_path FROM downloads").fetchone()
         assert tuple(row) == ("/scratch/.cove-work-a", "/scratch/f")
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
 
 
 def _v0_db(path):

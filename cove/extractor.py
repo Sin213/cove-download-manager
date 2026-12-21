@@ -30,6 +30,21 @@ MAX_INFO_OUTPUT = 512 * 1024
 MAX_INFO_TITLE = 200
 MAX_INFO_FORMATS = 2000
 MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT = 32, 16384
+# Output containers a user can ask for. "" is Auto: the engine's own choice.
+VIDEO_CONTAINERS = ("mp4", "mkv", "webm")
+CONTAINER_LABELS = {"mp4": "MP4", "mkv": "MKV", "webm": "WebM"}
+# Codec families each container can carry by stream copy, as (video, audio).
+# Matroska takes any. Cove does not rank compatible audio codecs: yt-dlp does.
+# "mp4a" is the MPEG-4 audio family, but a few of its object types are codecs
+# MP4 is not offered here: 0xDD is Vorbis and 0xA9-0xAC are DTS.
+_CONTAINER_CODECS = {
+    "mp4": (
+        "avc[13]|h264|hvc1|hev1|hevc|h265|av0?1|vp0?9",
+        "mp4a(?!(?i:[.](?:dd|a[9abc])$))|aac|opus|ac-3|ec-3|mp3",
+    ),
+    "webm": ("vp0?[89]|av0?1", "opus|vorbis"),
+    "mkv": None,
+}
 
 
 def is_single_http_url(url: str) -> bool:
@@ -179,6 +194,55 @@ def quality_format_selector(height: int, *, direct_only: bool = False) -> str:
     )
 
 
+def container_format_selector(
+    container: str, height: int = 0, *, direct_only: bool = False,
+) -> str:
+    """Streams that can be copied into `container`, never converted.
+
+    Separate video and audio are merged; one combined stream is used as it is
+    when it already is that container, or remuxed when its codecs fit. With an
+    explicit `height` it is exactly that height. Auto (0) keeps the usual cap
+    of 1080p. Nothing here falls back to another container or height.
+    """
+    if container not in _CONTAINER_CODECS:
+        raise ValueError("Invalid video container")
+    protocol = "[protocol~='^https?$']" if direct_only else ""
+    codecs = _CONTAINER_CODECS[container]
+    video = f"[vcodec~='^({codecs[0]})']" if codecs else ""
+    audio = f"[acodec~='^({codecs[1]})']" if codecs else ""
+    # A combined-stream alternative also takes a video with no audio at all. yt-dlp's
+    # "b" only falls back to video-only when no format of the video carries audio, so
+    # available audio in an unsupported codec is never silently dropped this way.
+    silent_ok = f"[acodec~='^({codecs[1]}|none$)']" if codecs else ""
+
+    # A site's own label for a combined stream is trusted only where the codecs
+    # are compatible or not reported; a known incompatible codec is refused.
+    native = ""
+    if codecs:
+        native = (
+            f"[ext={container}][vcodec~=?'^({codecs[0]}|unknown)']"
+            f"[acodec~=?'^({codecs[1]}|unknown|none$)']{protocol}"
+        )
+
+    # As in Auto, "bv*" ranks combined and video-only streams together, so a
+    # compatible 1080p combined stream is not passed over for 240p separate ones.
+    # Where codecs matter, a combined stream is only a candidate when its own audio
+    # fits: yt-dlp keeps that audio and drops the separately paired one.
+    combined_audio = f"[acodec~='^({codecs[1]}|none$)']" if codecs else ""
+
+    def alternatives(size: str, separate: bool) -> list[str]:
+        found = [f"bv*{size}{video}{combined_audio}{protocol}+ba{audio}{protocol}"] if separate else []
+        found.append(f"b{size}{video}{silent_ok}{protocol}")
+        return found + ([f"b{size}{native}"] if native else [])
+
+    size = f"[height={height}]" if height else "[height<=1080]"
+    choices = alternatives(size, True)
+    if not height:
+        # As in Auto: a combined stream of any size beats having nothing.
+        choices += alternatives("", False)
+    return "/".join(choices)
+
+
 def ytdlp_command(
     url: str,
     output_template: str,
@@ -190,7 +254,10 @@ def ytdlp_command(
     user_agent: str = "",
     print_title: bool = False,
     height: int = 0,
+    container: str = "",
 ) -> list[str]:
+    if container and container not in VIDEO_CONTAINERS:
+        raise ValueError("Invalid video container")
     cmd = [executable or resolve_ytdlp() or "yt-dlp"]
     scope, url = _ytdlp_scope(url, source_address, print_title)
     cmd += scope
@@ -203,7 +270,7 @@ def ytdlp_command(
         "--newline",
         "--no-playlist",
         "--merge-output-format",
-        "mp4",
+        container or "mp4",
         "--no-overwrites",
         "--no-post-overwrites",
         "--progress",
@@ -218,12 +285,17 @@ def ytdlp_command(
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f",
         (
+            container_format_selector(container, height, direct_only=bool(source_address))
+            if container else
             quality_format_selector(height, direct_only=bool(source_address)) if height else
             "bv*[height<=1080][protocol~='^https?$']+ba[protocol~='^https?$']/"
             "b[height<=1080][protocol~='^https?$']/b[protocol~='^https?$']"
             if source_address else "bv*[height<=1080]+ba/b[height<=1080]/b"
         ),
     ]
+    if container:
+        # A single stream that is not already this container is copied into it.
+        cmd += ["--remux-video", container]
     # A browser's full cookie jar for a YouTube page is large enough that
     # YouTube answers yt-dlp's webpage/API requests with HTTP 413. Public
     # videos need no cookies, including the Commons and Archive.org pages.
@@ -366,6 +438,85 @@ def format_duration(seconds: int) -> str:
     hours, rest = divmod(int(seconds), 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _ebml_number(head: bytes, pos: int, *, keep_marker: bool) -> tuple[int, int] | None:
+    if pos >= len(head):
+        return None
+    first, length, mask = head[pos], 1, 0x80
+    while length <= 8 and not first & mask:
+        mask >>= 1
+        length += 1
+    if length > 8 or pos + length > len(head):
+        return None
+    value = first if keep_marker else first & (mask - 1)
+    for byte in head[pos + 1:pos + length]:
+        value = (value << 8) | byte
+    if not keep_marker and value == (1 << (7 * length)) - 1:
+        return None  # All value bits set means "unknown size"; a header needs a definite one.
+    return value, length
+
+
+def _ebml_doctype(head: bytes) -> str | None:
+    """The DocType a Matroska or WebM file declares in its EBML header."""
+    if head[:4] != b"\x1a\x45\xdf\xa3":
+        return None
+    size = _ebml_number(head, 4, keep_marker=False)
+    if size is None:
+        return None
+    pos = 4 + size[1]
+    end = pos + size[0]
+    if end > len(head):
+        return None  # The declared header is not all here.
+    doctype = None
+    while pos < end:
+        ident = _ebml_number(head, pos, keep_marker=True)
+        if ident is None:
+            return None
+        length = _ebml_number(head, pos + ident[1], keep_marker=False)
+        if length is None:
+            return None
+        start = pos + ident[1] + length[1]
+        if start + length[0] > end:
+            return None  # An element that overruns its parent is damaged.
+        if ident[0] == 0x4282:
+            if doctype is not None:
+                return None  # Two DocTypes cannot both be the file's.
+            doctype = head[start:start + length[0]].decode("ascii", errors="replace")
+        pos = start + length[0]
+    # Every element has been checked, so a good DocType is not a lucky prefix.
+    return doctype
+
+
+# Major brands of a complete MP4 file. QuickTime ("qt  ") and 3GPP are other
+# formats, which an MP4 request does not promise.
+_MP4_BRANDS = frozenset(
+    (b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"iso7", b"iso8", b"iso9",
+     b"mp41", b"mp42", b"avc1", b"M4V ")
+)
+HEAD_BYTES = 4096
+
+
+def container_head_matches(head: bytes, container: str) -> bool:
+    """Whether a file's first bytes show a complete header of `container`."""
+    if container == "mp4":
+        size = int.from_bytes(head[:4], "big")
+        return (
+            head[4:8] == b"ftyp" and 16 <= size <= len(head) and size % 4 == 0
+            and head[8:12] in _MP4_BRANDS
+        )
+    expected = {"mkv": "matroska", "webm": "webm"}.get(container)
+    return expected is not None and _ebml_doctype(head) == expected
+
+
+def container_matches(path, container: str) -> bool:
+    """Whether the file really is `container`, by its own header, not its name."""
+    try:
+        with open(path, "rb") as stream:
+            head = stream.read(HEAD_BYTES)
+    except OSError:
+        return False
+    return container_head_matches(head, container)
 
 
 def parse_ytdlp_title(line: str) -> str | None:

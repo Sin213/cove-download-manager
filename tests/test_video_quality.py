@@ -403,7 +403,7 @@ def test_v8_database_upgrades_with_every_row_on_auto(tmp_path):
         assert columns["video_height"]["notnull"] == 1 and columns["video_height"]["dflt_value"] == "0"
         row = conn.execute("SELECT * FROM downloads").fetchone()
         assert row["video_height"] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
         assert queue._task_from_persisted_row(row).video_height == 0
 
 
@@ -805,6 +805,7 @@ def test_download_button_passes_only_a_real_choice(monkeypatch, height, extra):
     dialog.return_value.exec.return_value = 1
     dialog.return_value.get_url.return_value = URL
     dialog.return_value.get_video_height.return_value = height
+    dialog.return_value.get_video_container.return_value = ""
     monkeypatch.setattr(main_window, "AddVideoDialog", dialog, raising=False)
     window = Mock()
     window.queue.find_duplicate.return_value = None

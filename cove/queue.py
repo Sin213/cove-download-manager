@@ -170,6 +170,40 @@ class _UnplayableVideoError(OutputPathError):
     pass
 
 
+class _WrongContainerError(OutputPathError):
+    """The finished file is not the container the user explicitly asked for."""
+
+
+def _video_conversion_message(container: str) -> str:
+    from .extractor import CONTAINER_LABELS
+
+    return (
+        f"Cove could not save this video as {CONTAINER_LABELS[container]} without converting "
+        "it, so nothing was kept. Add it again with another format, or use Auto."
+    )
+
+
+def _video_unavailable_message(height: int, container: str) -> str:
+    """What to tell the user when the engine has no stream for an explicit choice."""
+    from .extractor import CONTAINER_LABELS
+
+    label = CONTAINER_LABELS.get(container, "")
+    if height and label:
+        return (
+            f"This video has no {height}p version that can be saved as {label} without "
+            "converting it. Add it again with another resolution or format, or use Auto."
+        )
+    if label:
+        return (
+            f"This video cannot be saved as {label} without converting it. "
+            "Add it again with another format, or use Auto."
+        )
+    return (
+        f"The selected {height}p resolution is not available for this "
+        "video right now. Add it again to choose another resolution, or use Auto."
+    )
+
+
 def _video_error_facts(exc: BaseException) -> dict:
     """Keep numeric OS codes across wrappers without formatting any exception."""
     facts = {"error_type": type(exc).__name__}
@@ -231,6 +265,10 @@ VIDEO_QUALITY_UNREADABLE = (
     "The saved video resolution for this download could not be read, so it was not started. "
     "Add the video again to choose a resolution."
 )
+VIDEO_FORMAT_UNREADABLE = (
+    "The saved video format for this download could not be read, so it was not started. "
+    "Add the video again to choose a format."
+)
 
 
 def _checked_video_height(value) -> int:
@@ -240,6 +278,40 @@ def _checked_video_height(value) -> int:
     if type(value) is not int or not (value == 0 or MIN_VIDEO_HEIGHT <= value <= MAX_VIDEO_HEIGHT):
         raise ValueError("Invalid video height")
     return value
+
+
+def _checked_video_container(value) -> str:
+    """A chosen output container, or "" for Auto. Anything else is refused, never mapped."""
+    from .extractor import VIDEO_CONTAINERS
+
+    if type(value) is not str or not (value == "" or value in VIDEO_CONTAINERS):
+        raise ValueError("Invalid video format")
+    return value
+
+
+# The stem of every file the extractor writes into its private work directory.
+_EXTRACTOR_STEM = "movie"
+
+
+def _final_output_present(work, container: str) -> bool:
+    """Whether the run's final-named output already exists in its work directory.
+
+    yt-dlp writes a remux straight to that name, so after an interrupted run it may
+    be half written, and on a relaunch yt-dlp takes its mere presence as a finished
+    download. If this cannot be established, assume it is present.
+    """
+    try:
+        os.lstat(work.path / f"{_EXTRACTOR_STEM}.{container}")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _video_placeholder(container: str = "") -> str:
+    """The provisional name shown before the title is known; the real file sets the suffix."""
+    return f"video.{container or 'mp4'}"
 
 
 @dataclass(frozen=True)
@@ -282,11 +354,14 @@ class PreparedDownload:
     # Resolution chosen in the video dialog; 0 is Auto. Separate from
     # source_type because a pasted YouTube link is also a video task.
     video_height: int = 0
+    # Output container chosen in the same dialog; "" is Auto.
+    video_container: str = ""
 
     def __post_init__(self) -> None:
         if type(self.browser_cookies_seen) is not bool:
             raise TypeError("browser_cookies_seen must be a bool")
         _checked_video_height(self.video_height)
+        _checked_video_container(self.video_container)
 
 
 class _P2PConsentGrant:
@@ -836,6 +911,7 @@ def _task_from_persisted_row(row) -> "DownloadTask":
         debrid_item_id=_row_get(row, "debrid_item_id", "") or "",
         debrid_file_id=_row_get(row, "debrid_file_id", "") or "",
         video_height=_stored_video_height(row),
+        video_container=_stored_video_container(row),
     )
 
 
@@ -847,8 +923,20 @@ def _stored_video_height(row) -> int:
         raise VideoQualityUnreadable from None
 
 
+def _stored_video_container(row) -> str:
+    value = _row_get(row, "video_container", "")
+    try:
+        return _checked_video_container(value)
+    except ValueError:
+        raise VideoFormatUnreadable from None
+
+
 class VideoQualityUnreadable(Exception):
     """A saved resolution that cannot be read; Auto must not be guessed instead."""
+
+
+class VideoFormatUnreadable(Exception):
+    """A saved output format that cannot be read; Auto must not be guessed instead."""
 
 
 @dataclass
@@ -917,6 +1005,9 @@ class DownloadTask:
     # Pixel height the user chose for a video download; 0 is Auto. Persisted
     # by the v9 schema and never changed after the task is created.
     video_height: int = 0
+    # Output container the user chose ("mp4", "mkv" or "webm"); "" is Auto.
+    # Persisted by the v10 schema and never changed after the task is created.
+    video_container: str = ""
     # Transient debrid state, deliberately absent from the 'downloads'
     # table and from _task_from_persisted_row. `resolved_url` is a
     # short-lived secret on the provider's delivery node: it is handed to
@@ -1272,11 +1363,15 @@ class QueueManager(QObject):
             ).fetchall()
         unreadable: list[int] = []
         unreadable_quality: list[int] = []
+        unreadable_format: list[int] = []
         for row in rows:
             try:
                 t = _task_from_persisted_row(row)
             except VideoQualityUnreadable:
                 unreadable_quality.append(row["id"])
+                continue
+            except VideoFormatUnreadable:
+                unreadable_format.append(row["id"])
                 continue
             except TorrentError:
                 # The row says some files were chosen but no longer says
@@ -1313,6 +1408,14 @@ class QueueManager(QObject):
                     (VIDEO_QUALITY_UNREADABLE, time.time(), tid),
                 )
             self._diag("queue", "video_quality_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_format:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (VIDEO_FORMAT_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "video_format_unreadable", "ERROR", task_id=tid)
 
     # aria2 download status -> Cove task status. "waiting" is omitted on
     # purpose: a waiting download has a gid but isn't polled by _poll_active,
@@ -1703,6 +1806,7 @@ class QueueManager(QObject):
         intake: str = "unknown",
         selected_files=None,
         video_height: int = 0,
+        video_container: str = "",
     ) -> Optional[int]:
         """Add one URL to the queue.
 
@@ -1736,6 +1840,7 @@ class QueueManager(QObject):
             intake=intake,
             selected_files=selected_files,
             video_height=video_height,
+            video_container=video_container,
         )
         if prepared is None:
             return None
@@ -1760,6 +1865,7 @@ class QueueManager(QObject):
         intake: str = "unknown",
         selected_files=None,
         video_height: int = 0,
+        video_container: str = "",
     ) -> Optional[PreparedDownload]:
         """Classify one URL and compute its task specification.
 
@@ -1809,6 +1915,14 @@ class QueueManager(QObject):
             # Only the video dialog offers a resolution. Dropping it would
             # download something other than what was asked for.
             self.error.emit("A video resolution can only be chosen for a video download.")
+            return None
+        try:
+            video_container = _checked_video_container(video_container)
+        except ValueError:
+            self.error.emit("Choose a valid video format.")
+            return None
+        if video_container and not dedicated_video:
+            self.error.emit("A video format can only be chosen for a video download.")
             return None
         if dedicated_video:
             from .extractor import is_single_http_url
@@ -1896,7 +2010,8 @@ class QueueManager(QObject):
             else:
                 path_part = urlparse(url).path.rsplit("/", 1)[-1]
                 stem = path_part.rsplit(".", 1)[0] if "." in path_part else "video"
-            filename = media_output_filename(stem, ".mp4") if media_page else f"{stem}.mp4"
+            suffix = f".{video_container or 'mp4'}"
+            filename = media_output_filename(stem, suffix) if media_page else f"{stem}{suffix}"
             category = "Videos"
         else:
             category = categorize(url)
@@ -1932,6 +2047,7 @@ class QueueManager(QObject):
             intake=intake,
             selected_files=selection,
             video_height=video_height,
+            video_container=video_container,
         )
 
     def commit_prepared(
@@ -1965,6 +2081,7 @@ class QueueManager(QObject):
             selected_files=prepared.selected_files,
             debrid_route=prepared.debrid_route,
             video_height=prepared.video_height,
+            video_container=prepared.video_container,
         )
         t.browser_cookies_seen = prepared.browser_cookies_seen
         with db.connect() as conn:
@@ -1975,8 +2092,8 @@ class QueueManager(QObject):
                      created_at, category, backend, filename,
                      referrer, user_agent,
                      source_type, info_hash, torrent_name, torrent_path,
-                     selected_files, debrid_route, video_height)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     selected_files, debrid_route, video_height, video_container)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     prepared.url,
@@ -1997,6 +2114,7 @@ class QueueManager(QObject):
                     torrent.serialize_file_selection(prepared.selected_files),
                     prepared.debrid_route,
                     prepared.video_height,
+                    prepared.video_container,
                 ),
             )
             t.id = cur.lastrowid
@@ -2382,7 +2500,7 @@ class QueueManager(QObject):
 
     def _publish_extractor_output(
         self, work: WorkDirectory, reported: str, requested: str, *,
-        use_media_suffix: bool = False, video: bool = False,
+        use_media_suffix: bool = False, video: bool = False, container: str = "",
     ):
         """Publish the run's finished file, tolerating a stale reported name.
 
@@ -2402,8 +2520,27 @@ class QueueManager(QObject):
             return media_output_filename(media_requested_stem(requested), suffix)
 
         def publish(source, name):
+            options = {}
+            if container:
+                # An explicit format is a promise about the file, not its name:
+                # the suffix and the file's own header must both agree. The header
+                # is read from the same pinned file that is then published.
+                from .extractor import HEAD_BYTES, container_head_matches
+
+                # A stale reported name is still a missing file, which the caller
+                # recovers from, so existence is settled before the suffix.
+                if validate_engine_output(work, source).suffix.lower() != f".{container}":
+                    raise _WrongContainerError("Output is not the requested video format")
+
+                def verify_head(head: bytes) -> None:
+                    if not container_head_matches(head, container):
+                        raise _WrongContainerError("Output is not the requested video format")
+
+                options = {"verify_head": verify_head, "head_bytes": HEAD_BYTES}
             size = [0]
-            published, identity = publish_output(work, source, name, return_identity=True, size_out=size)
+            published, identity = publish_output(
+                work, source, name, return_identity=True, size_out=size, **options,
+            )
             return published, identity, size[0]
 
         if reported:
@@ -4649,7 +4786,7 @@ class QueueManager(QObject):
                 self._spawn(self.rpc.remove, t.gid, on_fail=lambda *_: None)
                 t.gid = None
             if t.status == "error" and t.source_type == SOURCE_VIDEO:
-                t.filename = "video.mp4"
+                t.filename = _video_placeholder(t.video_container)
             if t.backend == "yt-dlp":
                 t.completed_bytes = t.total_bytes = 0
                 t.reset_display_progress()
@@ -5884,7 +6021,7 @@ class QueueManager(QObject):
 
         video = t.source_type == SOURCE_VIDEO
         use_media_suffix = video or _is_media_page_url(t.url)
-        requested = t.filename or "video.mp4"
+        requested = t.filename or _video_placeholder(t.video_container)
         try:
             requested = validate_public_filename(requested)
         except OutputPathError as exc:
@@ -5898,6 +6035,12 @@ class QueueManager(QObject):
         # Recheck ownership at the point of use after the launch gates.
         run_work = self._reusable_extractor_work(t)
         self._extractor_paused_work.discard(t.id)
+        if run_work is not None and t.video_container and _final_output_present(run_work, t.video_container):
+            # The previous run may have been stopped while writing that file, and
+            # yt-dlp would call it finished. Do not reuse this directory: start in a
+            # fresh private one and let the old one be retired and cleaned as usual.
+            self._diag("extractor", "fresh_work_after_unfinished_output", "INFO", task_id=t.id)
+            run_work = None
 
         if run_work is None:
             self._retire_extractor_run(t.id)
@@ -5915,7 +6058,7 @@ class QueueManager(QObject):
         environment.insert("COVE_YTDLP_WORK", str(run_work.path).replace("%", "%%"))
         cmd = ytdlp_command(
             t.url,
-            os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s"),
+            os.path.join("${COVE_YTDLP_WORK}", f"{_EXTRACTOR_STEM}.%(ext)s"),
             executable=executable,
             source_address=source_address,
             print_title=video,
@@ -5923,6 +6066,7 @@ class QueueManager(QObject):
             referrer=t.referrer,
             user_agent=t.user_agent,
             **({"height": t.video_height} if t.video_height else {}),
+            **({"container": t.video_container} if t.video_container else {}),
         )
 
         proc = QProcess(self)
@@ -5967,7 +6111,8 @@ class QueueManager(QObject):
                 title = parse_ytdlp_title(line)
                 if title is not None:
                     title_seen = True
-                    t.filename = media_output_filename(video_title_stem(title), ".mp4")
+                    t.filename = media_output_filename(
+                        video_title_stem(title), f".{t.video_container or 'mp4'}")
                     self.task_changed.emit(t.id)
                     return
             final_path = parse_ytdlp_final_path(line)
@@ -6093,6 +6238,7 @@ class QueueManager(QObject):
                     published, identity, published_size = self._publish_extractor_output(
                         work, reported, t.filename if video else requested,
                         use_media_suffix=use_media_suffix, video=video,
+                        container=t.video_container if video else "",
                     )
                 except (OSError, OutputPathError) as exc:
                     t.completed_bytes = t.total_bytes = 0
@@ -6101,7 +6247,9 @@ class QueueManager(QObject):
                     if not video:
                         self._cleanup_engine_work(work, task_id=t.id)
                     t.status = "error"
-                    if isinstance(exc, _UnplayableVideoError):
+                    if isinstance(exc, _WrongContainerError):
+                        t.error = _video_conversion_message(t.video_container)
+                    elif isinstance(exc, _UnplayableVideoError):
                         t.error = "The address did not give a playable video file."
                     elif video:
                         t.error = "Could not publish the downloaded video."
@@ -6142,11 +6290,12 @@ class QueueManager(QObject):
                         'Update yt-dlp or select "Any interface" under Settings → BitTorrent.'
                     )
                 else:
-                    if video and t.video_height and "Requested format is not available" in output:
-                        t.error = (
-                            f"The selected {t.video_height}p resolution is not available for this "
-                            "video right now. Add it again to choose another resolution, or use Auto."
-                        )
+                    if video and (t.video_height or t.video_container) and (
+                        "Requested format is not available" in output
+                    ):
+                        t.error = _video_unavailable_message(t.video_height, t.video_container)
+                    elif video and t.video_container and "Postprocessing" in output:
+                        t.error = _video_conversion_message(t.video_container)
                     elif video:
                         t.error = (
                             "No downloadable video was found at this address." if unsupported else
@@ -6239,7 +6388,7 @@ class QueueManager(QObject):
         ):
             return
         if t.status == "error" and t.source_type == SOURCE_VIDEO:
-            t.filename = "video.mp4"
+            t.filename = _video_placeholder(t.video_container)
         t.status = "active"
         t.error = None
         # Every fresh attempt - a retry, a force-start, a resume that has to

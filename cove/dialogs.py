@@ -53,7 +53,14 @@ from .config import (
     Settings,
 )
 from .debrid import DebridError
-from .extractor import VideoInfo, VideoInfoUnavailable, format_duration, is_single_http_url
+from .extractor import (
+    CONTAINER_LABELS,
+    VIDEO_CONTAINERS,
+    VideoInfo,
+    VideoInfoUnavailable,
+    format_duration,
+    is_single_http_url,
+)
 from .indexer_editor import IndexerEditorDialog
 from .netiface import ANY_INTERFACE, ANY_INTERFACE_LABEL, list_interfaces
 from .output_paths import OutputPathError, validate_public_filename
@@ -295,15 +302,16 @@ def torrent_file_problem(path) -> str:
 
 
 class AddVideoDialog(QDialog):
-    """Paste a video URL, optionally look up its resolutions, choose one.
+    """Paste a video URL, optionally look up its resolutions, choose one and a format.
 
-    Auto is the default and needs no lookup. `lookup_plan(url)` is the queue's
+    Auto is the default for both and needs no lookup. `lookup_plan(url)` is the queue's
     network-policy gate for a lookup: it returns the engine and the bound
     source address, or raises VideoInfoUnavailable. Without one the lookup is
     unavailable and the dialog only offers Auto.
     """
 
     AUTO_LABEL = "Auto (best up to 1080p)"
+    FORMAT_AUTO_LABEL = "Auto"
 
     def __init__(self, parent=None, lookup_plan=None):
         super().__init__(parent)
@@ -353,6 +361,12 @@ class AddVideoDialog(QDialog):
         form.setSpacing(10)
         self.quality = QComboBox()
         form.addRow("Quality", self.quality)
+        # The output format does not depend on a lookup, so it is always offered.
+        self.format = QComboBox()
+        self.format.addItem(self.FORMAT_AUTO_LABEL, "")
+        for container in VIDEO_CONTAINERS:
+            self.format.addItem(CONTAINER_LABELS[container], container)
+        form.addRow("Format", self.format)
         layout.addLayout(form)
         self._reset_quality()
 
@@ -365,6 +379,11 @@ class AddVideoDialog(QDialog):
         """The chosen pixel height, or 0 for Auto."""
         height = self.quality.currentData()
         return height if type(height) is int and height > 0 else 0
+
+    def get_video_container(self) -> str:
+        """The chosen output container ("mp4", "mkv" or "webm"), or "" for Auto."""
+        container = self.format.currentData()
+        return container if container in VIDEO_CONTAINERS else ""
 
     def _reset_quality(self) -> None:
         self.quality.clear()

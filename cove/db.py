@@ -181,6 +181,12 @@ _MIGRATIONS = [
     [
         "ALTER TABLE downloads ADD COLUMN video_height INTEGER NOT NULL DEFAULT 0",
     ],
+    # v9 -> v10: the output container a user chose for a video ("mp4", "mkv" or
+    # "webm"). Additive; '' means Auto, which every existing row keeps, so legacy
+    # downloads behave exactly as before.
+    [
+        "ALTER TABLE downloads ADD COLUMN video_container TEXT NOT NULL DEFAULT ''",
+    ],
 ]
 
 

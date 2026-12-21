@@ -2339,8 +2339,11 @@ class MainWindow(QMainWindow):
         if match and not self._confirm_duplicate(match, dedup.safe_label(cand)):
             return
         # Auto is the absence of a choice, so it adds the same request as before.
-        height = dlg.get_video_height()
-        options = {"video_height": height} if height else {}
+        height, container = dlg.get_video_height(), dlg.get_video_container()
+        options = {
+            **({"video_height": height} if height else {}),
+            **({"video_container": container} if container else {}),
+        }
         self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO, **options)
 
     def _add_download(self) -> None:
