@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -47,8 +48,35 @@ from .torrent import TorrentError
 URL_RE = re.compile(r"https?://\S+|ftp://\S+|magnet:\?\S+", re.IGNORECASE)
 # How long a stopped extractor run may take to leave nothing alive, and how
 # long quit waits for the same. Past either, termination is unconfirmed.
+# The shutdown allowance covers the stops and then the cleanup attempts that follow them: nothing
+# new is begun once it is spent, but a filesystem call already underway cannot be interrupted.
 _EXTRACTOR_STOP_SECONDS = 5
 _EXTRACTOR_SHUTDOWN_SECONDS = 3
+# Windows ends a killed process asynchronously, so even a forced kill can stay pending behind I/O.
+# This much longer, a tree stop is given up on: unconfirmed, its directory out of reuse.
+_EXTRACTOR_STOP_GRACE_MS = 2000
+# Windows keeps a killed process's files busy (a sharing violation) for a moment while the
+# process is torn down, so cleaning right after a confirmed stop is retried for about 2.5 s.
+_BUSY_WINERRORS = (32, 33)
+_CLEANUP_BUSY_RETRY_MS = (50, 100, 200, 400, 800, 1000)
+
+
+def _stop_cleanup_options(extractor_tree: bool) -> dict:
+    """Keyword options for cleaning right after a stop: Windows waits out files a killed process still holds."""
+    return {"busy_retries": _CLEANUP_BUSY_RETRY_MS} if extractor_tree and sys.platform == "win32" else {}
+
+
+def _windows_taskkill_argv(pid: int) -> list[str] | None:
+    """Command that ends a launcher and every process below it, or None if it cannot be built.
+
+    taskkill finds the tree through the parent, so the launcher has to be alive when it runs.
+    """
+    root = os.environ.get("SystemRoot")
+    if not pid or not root:
+        return None
+    return [os.path.join(root, "System32", "taskkill.exe"), "/F", "/T", "/PID", str(pid)]
+
+
 _EXTRACTOR_UNSETTLED_MESSAGE = (
     "The download ended while parts of it were still running, so Cove kept its files "
     "and published nothing. Add it again to retry."
@@ -1159,6 +1187,13 @@ class QueueManager(QObject):
         # Linux: every extractor run still owned, until its group is settled.
         self._extractor_groups: dict[QProcess, extractor_group.RunGroup] = {}
         self._extractor_shutdown = False
+        # Windows: launchers whose process tree is being stopped, with the taskkill helper doing
+        # it and the private directory (if any) that goes once the tree is confirmed gone. A
+        # Cancel or Remove has already dropped such a launcher from _extractor_procs, so quit
+        # reads this to keep accounting for it until the stop settles.
+        self._extractor_stopping: dict[QProcess, dict] = {}
+        # Directories whose tree is confirmed gone but whose cleanup is waiting out busy files.
+        self._busy_cleanups: list[WorkDirectory] = []
         # Tasks with a tellStatus outstanding. See _poll_active.
         self._polling: set[int] = set()
         self._poll = QTimer(self)
@@ -3808,13 +3843,21 @@ class QueueManager(QObject):
         self._maybe_start_next()
 
     def _cleanup_engine_work(
-        self, work: WorkDirectory | None, task_id: int | None = None, *, video: bool = False
+        self, work: WorkDirectory | None, task_id: int | None = None, *, video: bool = False,
+        busy_retries: tuple[int, ...] = (),
     ) -> None:
         if work is None:
             return
         try:
             cleanup_work_directory(work)
         except (OSError, OutputPathError) as exc:
+            if busy_retries and _video_error_facts(exc).get("winerror") in _BUSY_WINERRORS:
+                if work not in self._busy_cleanups:
+                    self._busy_cleanups.append(work)
+                QTimer.singleShot(busy_retries[0], lambda: self._cleanup_engine_work(
+                    work, task_id, video=video, busy_retries=busy_retries[1:]))
+                return
+            self._busy_cleanups[:] = [item for item in self._busy_cleanups if item != work]
             if video:
                 self._diag("extractor.publish", "work_cleanup", "WARNING",
                            task_id=task_id, result="failure", **_video_error_facts(exc))
@@ -3824,6 +3867,7 @@ class QueueManager(QObject):
                        task_id=task_id, result="failure", exc=exc)
             self.error.emit(f"Could not clean private output directory: {exc}")
         else:
+            self._busy_cleanups[:] = [item for item in self._busy_cleanups if item != work]
             self._diag("extractor.publish", "work_cleanup", "INFO",
                        task_id=task_id, result="success")
 
@@ -3873,10 +3917,21 @@ class QueueManager(QObject):
         on_stopped=None,
         *,
         video: bool = False,
-        pause_extractor: bool = False,
+        extractor_tree: bool = False,
+        keep_work: bool = False,
     ) -> None:
+        """Stop engine processes, then clean `work` once nothing can still be writing to it.
+
+        extractor_tree marks yt-dlp launchers. On Windows their whole process tree is ended: the
+        launcher starts a second yt-dlp, which starts FFmpeg, and ending only the launcher leaves
+        both writing. In that mode on_stopped receives whether the tree is confirmed gone.
+        keep_work leaves a confirmed-stopped directory alone (Pause). `work` is the directory the
+        run owns either way; an unconfirmed stop never cleans it.
+        """
         completed = False
         tree_confirmed = True
+        windows_tree = extractor_tree and sys.platform == "win32"
+        recorded: list[QProcess] = []
         processes = proc if isinstance(proc, tuple) else (proc,)
         remaining: list[QProcess] = []
         for candidate in processes:
@@ -3888,15 +3943,21 @@ class QueueManager(QObject):
             if completed:
                 return
             completed = True
+            if not remaining:
+                # Settled in full: nothing is left for quit to account for. A stop given up on keeps
+                # its record (and its directory out of reuse) until quit.
+                for engine in recorded:
+                    self._extractor_stopping.pop(engine, None)
             if not tree_confirmed:
                 # A writer may still own this directory: never clean it.
-                self._diag("extractor", "stop_unconfirmed", "WARNING",
-                           work_kept=work is not None)
+                self._diag("extractor", "stop_unconfirmed", "WARNING", work_kept=work is not None)
+            elif keep_work:
+                pass
             elif video:
-                self._cleanup_engine_work(work, video=True)
+                self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(extractor_tree))
             else:
-                self._cleanup_engine_work(work)
-            if pause_extractor:
+                self._cleanup_engine_work(work, **_stop_cleanup_options(extractor_tree))
+            if extractor_tree:
                 on_stopped(tree_confirmed)
             elif on_stopped is not None:
                 on_stopped()
@@ -3916,21 +3977,28 @@ class QueueManager(QObject):
         def _stop_windows_extractor(engine):
             nonlocal tree_confirmed
             tree_confirmed = False
-            pid = engine.processId()
-            root = os.environ.get("SystemRoot")
-            if not pid or not root:
+            # The stop record is what quit reads while this stop is unsettled, so it exists before
+            # anything can go wrong. Its verdict stays False when no tree stop could be dispatched,
+            # and holds the helper's result once it has settled (Qt reports a finished process once).
+            record = {"helper": None, "work": work, "verdict": False}
+            self._extractor_stopping[engine] = record
+            recorded.append(engine)
+            argv = _windows_taskkill_argv(engine.processId())
+            if argv is None:
                 engine.kill()
                 return
             # Either process can exit first. Keep the helper in the stop
             # until its outcome is known, even if the launcher is gone.
             helper = QProcess(self)
             remaining.append(helper)
+            record["helper"], record["verdict"] = helper, None
 
             def settled(code, *_args):
                 nonlocal tree_confirmed
                 if helper not in remaining:
                     return
                 tree_confirmed = code == 0
+                record["verdict"] = tree_confirmed
                 helper.deleteLater()
                 if not tree_confirmed and engine in remaining:
                     engine.kill()
@@ -3938,7 +4006,7 @@ class QueueManager(QObject):
 
             helper.finished.connect(settled)
             helper.errorOccurred.connect(lambda err: settled(1) if err == QProcess.FailedToStart else None)
-            helper.start(os.path.join(root, "System32", "taskkill.exe"), ["/F", "/T", "/PID", str(pid)])
+            helper.start(argv[0], argv[1:])
 
         group_stops: list[QProcess] = []
 
@@ -3972,12 +4040,22 @@ class QueueManager(QObject):
             )
             if candidate.state() == QProcess.NotRunning:
                 _process_stopped(candidate)
-            elif pause_extractor and sys.platform == "win32":
+            elif windows_tree:
                 _stop_windows_extractor(candidate)
             else:
                 candidate.terminate()
 
+        def _collect_late_results() -> None:
+            # A busy GUI thread delays Qt's delivery of results that already exist; asking settles them.
+            if windows_tree:
+                for candidate in tuple(remaining):
+                    try:
+                        candidate.waitForFinished(0)
+                    except RuntimeError:
+                        pass
+
         def _force_kill() -> None:
+            _collect_late_results()  # a process that has already finished is not killed
             for candidate in tuple(remaining):
                 if any(candidate is stop for stop in group_stops):
                     continue  # the group settlement alone completes (and bounds) its stop
@@ -3989,7 +4067,18 @@ class QueueManager(QObject):
                 except RuntimeError:
                     _process_stopped(candidate)
 
+        def _give_up() -> None:
+            nonlocal tree_confirmed
+            _collect_late_results()
+            if not completed:
+                # The tree is not known to be gone or its launcher is not reaped, so the directory
+                # stays out of reuse and cleanup; the stop record keeps it for quit.
+                tree_confirmed = False
+                _complete()
+
         QTimer.singleShot(5000, _force_kill)
+        if windows_tree:
+            QTimer.singleShot(5000 + _EXTRACTOR_STOP_GRACE_MS, _give_up)
 
     def _retire_hls_run(self, tid: int) -> None:
         proc = self._hls_procs.pop(tid, None)
@@ -4008,7 +4097,7 @@ class QueueManager(QObject):
         self._extractor_line_buffer.pop(tid, None)
         work = self._extractor_work.pop(tid, None)
 
-        def _retired() -> None:
+        def _retired(*_confirmed) -> None:
             if self._extractor_pause_pending.get(tid) is pending_proc:
                 self._extractor_pause_pending.pop(tid, None)
             self._maybe_start_next()
@@ -4022,7 +4111,8 @@ class QueueManager(QObject):
             # above asks that same callback to clean it instead of preserving it.
             return
         self._stop_engine_process((proc, pending_proc), work, _retired,
-                                  video=task is not None and task.source_type == SOURCE_VIDEO)
+                                  video=task is not None and task.source_type == SOURCE_VIDEO,
+                                  extractor_tree=sys.platform == "win32")
 
     @Slot()
     def stop_extractors_for_shutdown(self) -> None:
@@ -4058,8 +4148,116 @@ class QueueManager(QObject):
             if group.probe() is not True:
                 unconfirmed += 1
         self._extractor_groups.clear()
+        if sys.platform == "win32":
+            unconfirmed += self._stop_windows_extractors_for_shutdown(deadline)
         if unconfirmed:
             self._diag("extractor", "shutdown_unconfirmed", "WARNING", runs=unconfirmed)
+
+    def _stop_windows_extractors_for_shutdown(self, deadline: float) -> int:
+        """Windows quit: settle every extractor tree Cove still owns, then clean what cannot outlive it.
+
+        Runs while Cove is leaving, when Qt no longer delivers signals, so it starts its own
+        taskkill processes and waits for them directly. Every stop is settled before any directory
+        is touched. Only a taskkill that reported success, or an in-flight stop that did, confirms
+        a tree gone; a directory whose tree is not confirmed gone is kept. Confirmed directories are
+        then cleaned within what is left of the allowance (a paused run's included: nothing can reuse
+        it after Cove exits, since Resume after a restart starts a new run in a new directory), and
+        cleanup verifies each is still the directory Cove created. Returns how many launchers could
+        not be confirmed gone.
+        """
+        # Active runs, plus runs whose stop Cancel, Remove or Pause already started. A stop record
+        # holds the helper, its verdict and the directory whatever became of the queue's own state.
+        owned = {proc: {"work": self._extractor_work.get(tid)} for tid, proc in self._extractor_procs.items()}
+        for proc, record in self._extractor_stopping.items():
+            owned.setdefault(proc, {}).update(record)
+        self._extractor_stopping.clear()
+        # Runs paused earlier: their tree was confirmed gone when they paused and no launcher is left.
+        paused = [self._extractor_work[tid] for tid in self._extractor_paused_work
+                  if tid in self._extractor_work and tid not in self._extractor_procs
+                  and tid not in self._extractor_pause_pending]
+
+        def detach(*signals) -> None:
+            for signal in signals:
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+
+        launches = []
+        for proc, item in owned.items():
+            running, argv = False, None
+            try:
+                # A callback into a torn-down queue would touch deleted Qt objects.
+                detach(proc.readyReadStandardOutput, proc.finished, proc.errorOccurred)
+                helper = item.get("helper")
+                if helper is not None:
+                    detach(helper.finished, helper.errorOccurred)
+                running = proc.state() != QProcess.NotRunning
+                argv = _windows_taskkill_argv(proc.processId()) if running else None
+            except RuntimeError:
+                pass  # the Qt object is already gone
+            killer = None
+            if argv is not None and time.monotonic() < deadline:
+                try:
+                    killer = subprocess.Popen(
+                        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except OSError:
+                    killer = None
+            launches.append((proc, item, running, killer))
+
+        unconfirmed, cleanable = 0, []
+        for proc, item, running, killer in launches:
+            code, helper, verdict = None, item.get("helper"), item.get("verdict")
+            if killer is not None:
+                try:
+                    code = killer.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass  # left to finish on its own; nothing is confirmed
+            # The stop already underway may have ended the tree before our own taskkill ran.
+            gone = code == 0 or verdict is True
+            if not gone and verdict is None and helper is not None:
+                try:
+                    gone = (helper.waitForFinished(max(0, int((deadline - time.monotonic()) * 1000)))
+                            and helper.exitStatus() == QProcess.NormalExit and helper.exitCode() == 0)
+                except RuntimeError:
+                    pass
+            if not gone and (running or "verdict" in item):
+                unconfirmed += 1
+            if running and not gone:
+                try:
+                    proc.kill()
+                except RuntimeError:
+                    pass
+            if gone and item["work"] is not None:
+                cleanable.append(item["work"])
+        # Directories whose stop had confirmed the tree gone and were waiting out busy files.
+        cleanable += [work for work in paused + self._busy_cleanups if work not in cleanable]
+        self._busy_cleanups.clear()
+        for work in cleanable:
+            self._clean_work_at_shutdown(work, deadline)
+        return unconfirmed
+
+    def _clean_work_at_shutdown(self, work: WorkDirectory, deadline: float) -> None:
+        """Remove a directory whose writers are confirmed gone, waiting out busy files within the allowance."""
+        while True:
+            if time.monotonic() >= deadline:  # leaving matters more than tidying: keep it, say so
+                self._diag("extractor.publish", "work_cleanup", "WARNING", result="retained", at="shutdown")
+                return
+            try:
+                cleanup_work_directory(work)
+            except (OSError, OutputPathError) as exc:
+                facts = _video_error_facts(exc)
+                busy = facts.get("winerror") in _BUSY_WINERRORS
+                if busy and time.monotonic() + 0.05 < deadline:
+                    time.sleep(0.05)
+                    continue
+                self._diag("extractor.publish", "work_cleanup", "WARNING",
+                           result="retained" if busy else "failure", at="shutdown", **facts)
+            else:
+                self._diag("extractor.publish", "work_cleanup", "INFO", result="success", at="shutdown")
+            return
 
     def pause(self, tid: int) -> None:
         t = self.tasks.get(tid)
@@ -4097,9 +4295,9 @@ class QueueManager(QObject):
                     if self.tasks.get(tid) is not t or self._extractor_work.get(tid) is not work:
                         if tree_confirmed:
                             if t.source_type == SOURCE_VIDEO:
-                                self._cleanup_engine_work(work, video=True)
+                                self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(True))
                             else:
-                                self._cleanup_engine_work(work)
+                                self._cleanup_engine_work(work, **_stop_cleanup_options(True))
                         if not self._publication_shutdown:
                             self._maybe_start_next()
                         return
@@ -4112,7 +4310,7 @@ class QueueManager(QObject):
                         self._extractor_work.pop(tid, None)
                     self._mark_paused(tid)
 
-                self._stop_engine_process(proc, None, _paused_after_stop, pause_extractor=True)
+                self._stop_engine_process(proc, work, _paused_after_stop, extractor_tree=True, keep_work=True)
                 return
         if proc is not None or work is not None:
             # ffmpeg can't be suspended: pause kills the process and resume

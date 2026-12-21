@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1214,6 +1215,7 @@ def test_video_cleanup_diagnostics_on_stop(manager, running, monkeypatch, stop):
     monkeypatch.setattr(diagnostics, "emit", log.emit)
     monkeypatch.setattr(queue, "cleanup_work_directory", Mock(side_effect=PermissionError(13, "SECRET")))
     if stop == "retired":
+        monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="linux"))  # an orderly POSIX stop
         manager._retire_extractor_run(task.id)
     elif stop == "failed_start":
         proc.fail_to_start()
@@ -1504,3 +1506,749 @@ def test_video_button_duplicate_and_cancel(monkeypatch):
     window.queue.find_duplicate.return_value = None
     button.click()
     assert window.queue.add_url.call_count == 2 and window._confirm_duplicate.call_count == 2
+
+
+# --- Windows: Cancel/Remove and Quit stop the whole extractor tree ----------------------------
+#
+# yt-dlp.exe is a launcher that starts a second yt-dlp, which starts FFmpeg. Ending only the
+# launcher left both writing for the length of the merge and made the directory cleanup fail.
+
+TASKKILL = os.path.join("C:/Windows", "System32", "taskkill.exe")
+
+
+@pytest.fixture
+def windows_tree(manager, fake_process, monkeypatch):
+    """A Windows host: launchers have PIDs, and quit runs its own taskkill instead of a Qt helper."""
+    monkeypatch.setattr(queue, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    calls, outcome = [], SimpleNamespace(code=0, start_error=False)
+
+    class Popen:
+        def __init__(self, argv, **kwargs):
+            if outcome.start_error:
+                raise OSError("taskkill cannot start")
+            self.argv, self.kwargs, self.timeout = argv, kwargs, None
+            calls.append(self)
+
+        def wait(self, timeout=None):
+            self.timeout = timeout
+            if outcome.code is None:
+                raise subprocess.TimeoutExpired(self.argv, timeout)
+            self.returncode = outcome.code
+            return outcome.code
+
+    monkeypatch.setattr(queue, "subprocess", SimpleNamespace(
+        Popen=Popen, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+        CREATE_NO_WINDOW=0x08000000))
+    # What a finished taskkill helper reports, for a stop whose outcome quit has to read itself.
+    monkeypatch.setattr(fake_process, "NormalExit", 0, raising=False)
+    monkeypatch.setattr(fake_process, "exitStatus", lambda self: self.NormalExit, raising=False)
+    monkeypatch.setattr(fake_process, "exitCode", lambda self: getattr(self, "exit_code", 0), raising=False)
+
+    def wait_for_finished(self, _ms):
+        # Like Qt: true (and finished is emitted) only if it finishes now; false on a timeout and
+        # false if it had already finished.
+        code = getattr(self, "finishes_with", None)
+        if code is not None and self.state_value != self.NotRunning:
+            self.exit_code = code
+            self.finish(code)
+            return True
+        return False
+
+    monkeypatch.setattr(fake_process, "waitForFinished", wait_for_finished, raising=False)
+    return SimpleNamespace(calls=calls, outcome=outcome)
+
+
+def _launcher(monkeypatch, proc, pid=4242):
+    monkeypatch.setattr(proc, "processId", lambda: pid)
+    proc.kill = Mock()  # exit stays a separate event, as for a real launcher
+    return proc
+
+
+def _visible_files(work):
+    return [p.name for p in work.destination.iterdir() if not p.name.startswith(".cove-work-")]
+
+
+def _diag_events(monkeypatch):
+    log = diagnostics.DiagLogger()
+    monkeypatch.setattr(diagnostics, "emit", log.emit)
+    return lambda name: [r for r in log.records() if r["event"] == name]
+
+
+@pytest.mark.parametrize("phase", ["extracting", "merging"])
+def test_windows_cancel_ends_the_tree_then_cleans_and_the_queue_continues(
+    manager, running, windows_tree, monkeypatch, phase
+):
+    task, proc = running
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 1
+    waiting = manager.tasks[manager.add_url(URL + "&next", source_type="video")]
+    _launcher(monkeypatch, proc)
+    proc.emit_output(progress(42, 100) if phase == "extracting" else MERGING)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"partial merge")
+    published = Mock()
+    monkeypatch.setattr(queue, "publish_output", published)
+
+    manager.remove(task.id)
+
+    _engine, helper, _next_run = queue.QProcess.instances
+    assert (helper.program, helper.args) == (TASKKILL, ["/F", "/T", "/PID", "4242"])
+    assert proc.terminate_calls == 0 and not proc.kill.called
+    assert task.id not in manager.tasks and work.path.exists()  # not cleaned before the tree is gone
+    assert manager._extractor_stopping == {proc: {"helper": helper, "work": work, "verdict": None}}
+    assert waiting.status == "active" and list(manager._extractor_procs) == [waiting.id]
+    helper.finish(0)
+    assert work.path.exists()  # the launcher itself has not been reaped yet
+    proc.finish(-9)
+    assert not work.path.exists() and manager._extractor_stopping == {}
+    assert _visible_files(work) == [] and not published.called
+
+
+@pytest.mark.parametrize("failure", ["exit_code", "failed_start", "no_pid"])
+def test_windows_cancel_with_an_unconfirmed_tree_stop_keeps_the_directory(
+    manager, running, windows_tree, monkeypatch, failure
+):
+    task, proc = running
+    events = _diag_events(monkeypatch)
+    _launcher(monkeypatch, proc, pid=0 if failure == "no_pid" else 4242)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"a writer may still own this")
+
+    manager.remove(task.id)
+
+    assert task.id not in manager.tasks
+    if failure == "no_pid":
+        assert proc.kill.call_count == 1  # nothing could be dispatched: killed, never confirmed
+        assert manager._extractor_stopping[proc]["verdict"] is False  # and quit can still see it
+    else:
+        helper = queue.QProcess.instances[1]
+        helper.finish(1) if failure == "exit_code" else helper.fail_to_start()
+        assert proc.kill.call_count == 1  # the launcher alone is ended as a last resort
+    proc.finish(-9)
+    assert (work.path / "movie.temp.mp4").exists() and manager._extractor_stopping == {}
+    assert len(events("stop_unconfirmed")) == 1 and not events("work_cleanup")
+
+
+def test_windows_quit_ends_an_active_merge_tree_and_cleans_its_directory(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    proc.emit_output(MERGING)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    published = Mock()
+    monkeypatch.setattr(queue, "publish_output", published)
+
+    manager.stop_extractors_for_shutdown()
+
+    killer, = windows_tree.calls
+    assert killer.argv == [TASKKILL, "/F", "/T", "/PID", "4242"]
+    assert 0 < killer.timeout <= queue._EXTRACTOR_SHUTDOWN_SECONDS
+    assert not work.path.exists() and not proc.kill.called
+    assert [(r["fields"]["result"], r["fields"]["at"]) for r in events("work_cleanup")] == [("success", "shutdown")]
+    # Qt no longer runs callbacks once Cove is leaving: late events from the launcher are ignored.
+    proc.emit_output(progress(99, 100))
+    proc.finish(0)
+    assert task.status == "active" and not published.called and not events("shutdown_unconfirmed")
+
+
+@pytest.mark.parametrize("failure", ["not_found", "timeout", "cannot_start"])
+def test_windows_quit_never_treats_a_failed_tree_stop_as_confirmed(
+    manager, running, windows_tree, monkeypatch, failure
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    windows_tree.outcome.code = {"not_found": 128, "timeout": None, "cannot_start": 0}[failure]
+    windows_tree.outcome.start_error = failure == "cannot_start"
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"a writer may still own this")
+
+    manager.stop_extractors_for_shutdown()
+
+    assert (work.path / "movie.temp.mp4").exists() and proc.kill.call_count == 1
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == [1]
+    assert not events("work_cleanup")
+
+
+@pytest.mark.parametrize("state", ["launcher_alive", "launcher_alive_already_ended_by_the_stop",
+                                   "launcher_alive_already_ended_but_stop_failed", "launcher_gone_stop_succeeded",
+                                   "launcher_gone_stop_failed", "launcher_gone_stop_unfinished"])
+def test_windows_cancel_followed_at_once_by_quit_keeps_accounting(
+    manager, running, windows_tree, monkeypatch, state
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    manager.remove(task.id)
+    helper = queue.QProcess.instances[1]
+    assert task.id not in manager._extractor_procs and proc in manager._extractor_stopping
+    if state.startswith("launcher_alive_already"):
+        windows_tree.outcome.code = 128  # our taskkill finds nothing: the stop underway got there first
+        helper.finishes_with = 0 if state.endswith("by_the_stop") else 1
+    elif state != "launcher_alive":
+        proc.finish(-9)  # the tree stop is still outstanding
+        helper.finishes_with = {"launcher_gone_stop_succeeded": 0, "launcher_gone_stop_failed": 1}.get(state)
+    cleanups = Mock(wraps=queue.cleanup_work_directory)
+    monkeypatch.setattr(queue, "cleanup_work_directory", cleanups)
+
+    manager.stop_extractors_for_shutdown()
+    manager._maybe_start_next = Mock()  # nothing queued may start while leaving
+    helper.finish(0)
+    proc.finish(-9)
+
+    assert [c.argv[-1] for c in windows_tree.calls] == (["4242"] if state.startswith("launcher_alive") else [])
+    cleaned = state in ("launcher_alive", "launcher_alive_already_ended_by_the_stop", "launcher_gone_stop_succeeded")
+    assert work.path.exists() != cleaned and cleanups.call_count == int(cleaned)
+    assert not manager._maybe_start_next.called and manager._extractor_stopping == {}
+    # A stop whose outcome is not a success is reported, even when its launcher is already gone.
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == ([] if cleaned else [1])
+
+
+@pytest.mark.parametrize("remove_first", [False, True], ids=["pause", "pause_then_remove"])
+@pytest.mark.parametrize("tree_stop", ["confirmed", "not_found"])
+def test_windows_pause_followed_at_once_by_quit(
+    manager, running, windows_tree, monkeypatch, remove_first, tree_stop
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    windows_tree.outcome.code = 0 if tree_stop == "confirmed" else 128
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    published = Mock()
+    monkeypatch.setattr(queue, "publish_output", published)
+    manager.pause(task.id)
+    if remove_first:
+        manager.remove(task.id)  # detaches the directory from the pending pause
+
+    manager.stop_extractors_for_shutdown()
+
+    assert [c.argv[-1] for c in windows_tree.calls] == ["4242"]
+    # Nothing can resume it after Cove exits, so its directory goes - but only once the tree is confirmed gone.
+    assert work.path.exists() == (tree_stop == "not_found") and not published.called
+
+
+def test_windows_quit_signals_only_owned_launchers_and_cleans_paused_work_too(
+    manager, running, windows_tree, monkeypatch
+):
+    active, proc = running
+    _launcher(monkeypatch, proc, pid=4242)
+    active_work = manager._extractor_work[active.id]
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 2
+    paused = manager.tasks[manager.add_url(URL + "&paused", source_type="video")]
+    manager._launch(paused)
+    paused_proc = _launcher(monkeypatch, manager._extractor_procs[paused.id], pid=777)
+    paused_work = manager._extractor_work[paused.id]
+    manager.pause(paused.id)
+    queue.QProcess.instances[-1].finish(0)
+    paused_proc.finish(-9)
+    assert paused.status == "paused" and paused.id in manager._extractor_paused_work
+
+    manager.stop_extractors_for_shutdown()
+
+    assert [c.argv[-1] for c in windows_tree.calls] == ["4242"]  # no PID of anyone else is passed
+    assert not paused_work.path.exists() and not active_work.path.exists()
+
+
+def _busy(count):
+    """cleanup_work_directory failing `count` times with the sharing violation a just-killed process leaves."""
+    real = queue.cleanup_work_directory
+    state = SimpleNamespace(left=count, calls=0)
+
+    def cleanup(work):
+        state.calls += 1
+        if state.left:
+            state.left -= 1
+            error = PermissionError(13, "in use")
+            error.winerror = 32
+            raise error
+        return real(work)
+
+    return state, cleanup
+
+
+@pytest.mark.parametrize("busy", [2, 99], ids=["released", "never_released"])
+def test_windows_cleanup_waits_out_files_the_killed_processes_still_hold(
+    manager, running, windows_tree, monkeypatch, busy
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    timers = []
+    monkeypatch.setattr(queue.QTimer, "singleShot", lambda ms, callback: timers.append((ms, callback)))
+    state, cleanup = _busy(busy)
+    monkeypatch.setattr(queue, "cleanup_work_directory", cleanup)
+    errors = []
+    manager.error.connect(errors.append)
+    work = manager._extractor_work[task.id]
+    manager.remove(task.id)
+    queue.QProcess.instances[1].finish(0)
+    proc.finish(-9)
+    assert work.path.exists() and manager._busy_cleanups == [work] and not errors  # busy: no failure yet
+    while len(timers) and timers[-1][0] != 5000:
+        ms, callback = timers.pop()
+        callback()
+    delays = [ms for ms, _ in timers if ms != 5000]
+    if busy == 2:
+        assert not work.path.exists() and manager._busy_cleanups == [] and not errors
+        assert [r["fields"]["result"] for r in events("work_cleanup")] == ["success"]
+    else:
+        assert work.path.exists() and manager._busy_cleanups == [] and len(errors) == 1
+        assert state.calls == 1 + len(queue._CLEANUP_BUSY_RETRY_MS)
+        assert [r["fields"]["result"] for r in events("work_cleanup")] == ["failure"]
+    assert delays == []
+
+
+def test_windows_quit_finishes_a_cleanup_that_was_waiting_for_busy_files(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    monkeypatch.setattr(queue.QTimer, "singleShot", lambda ms, callback: None)  # the retry never gets to run
+    state, cleanup = _busy(1)
+    monkeypatch.setattr(queue, "cleanup_work_directory", cleanup)
+    work = manager._extractor_work[task.id]
+    manager.remove(task.id)
+    queue.QProcess.instances[1].finish(0)
+    proc.finish(-9)
+    assert work.path.exists() and manager._busy_cleanups == [work]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert not work.path.exists() and manager._busy_cleanups == []
+
+
+@pytest.mark.parametrize("busy", [3, 10 ** 6], ids=["released", "never_released"])
+def test_windows_quit_waits_for_busy_files_only_within_its_budget(
+    manager, running, windows_tree, monkeypatch, busy
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    state, cleanup = _busy(busy)
+    monkeypatch.setattr(queue, "cleanup_work_directory", cleanup)
+    work = manager._extractor_work[task.id]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert (not work.path.exists()) == (busy == 3)
+    assert clock.now - 1000.0 <= queue._EXTRACTOR_SHUTDOWN_SECONDS + 0.1  # never waits past the shutdown budget
+    # A directory still busy at the deadline is kept, and reported as such.
+    assert [r["fields"]["result"] for r in events("work_cleanup")] == (["success"] if busy == 3 else ["retained"])
+
+
+def test_windows_quit_keeps_directories_once_its_budget_is_spent(manager, running, windows_tree, monkeypatch):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    spent = windows_tree.calls  # the stop succeeds, but takes the whole budget
+    original_wait = queue.subprocess.Popen.wait
+
+    def slow_wait(self, timeout=None):
+        clock.now += queue._EXTRACTOR_SHUTDOWN_SECONDS
+        return original_wait(self, timeout)
+
+    monkeypatch.setattr(queue.subprocess.Popen, "wait", slow_wait)
+    work = manager._extractor_work[task.id]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert [c.argv[-1] for c in spent] == ["4242"] and work.path.exists()
+    assert [r["fields"]["result"] for r in events("work_cleanup")] == ["retained"]
+
+
+def test_windows_quit_dispatches_nothing_once_its_budget_is_spent(manager, running, windows_tree, monkeypatch):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    monkeypatch.setattr(queue, "_EXTRACTOR_SHUTDOWN_SECONDS", 0)
+    work = manager._extractor_work[task.id]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert windows_tree.calls == [] and proc.kill.call_count == 1 and work.path.exists()
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == [1]
+
+
+@pytest.mark.parametrize("exit_first", ["launcher", "helper"])
+def test_windows_cancel_settles_once_whichever_process_ends_last(
+    manager, running, windows_tree, monkeypatch, exit_first
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    changed = []
+    manager.task_changed.connect(changed.append)
+    work = manager._extractor_work[task.id]
+    manager.remove(task.id)
+    helper = queue.QProcess.instances[1]
+    first, second = (proc, helper) if exit_first == "launcher" else (helper, proc)
+
+    first.finish(-9 if first is proc else 0)
+    assert work.path.exists() and proc in manager._extractor_stopping  # one outcome is not a settled stop
+    second.finish(-9 if second is proc else 0)
+
+    assert not work.path.exists() and manager._extractor_stopping == {}
+    second.finished.emit(0, 0)  # a late duplicate event changes nothing
+    assert changed.count(task.id) == 0 and manager._busy_cleanups == []
+
+
+@pytest.mark.parametrize("helper_result", [0, 1], ids=["stop_succeeded", "stop_failed"])
+def test_windows_quit_uses_the_result_of_a_stop_that_had_already_settled(
+    manager, running, windows_tree, monkeypatch, helper_result
+):
+    # Qt reports a finished process only once: waitForFinished is false afterwards, so the verdict is kept.
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    windows_tree.outcome.code = 128  # our own taskkill finds the tree already gone
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    manager.remove(task.id)
+    queue.QProcess.instances[1].finish(helper_result)  # the launcher's own exit has not been delivered yet
+    assert proc in manager._extractor_stopping
+
+    manager.stop_extractors_for_shutdown()
+
+    ended = helper_result == 0
+    assert work.path.exists() != ended
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == ([] if ended else [1])
+
+
+def test_windows_cancel_that_cannot_dispatch_a_tree_stop_is_still_accounted_for_at_quit(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    monkeypatch.delenv("SystemRoot")  # no taskkill.exe path can be built
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"a writer may still own this")
+    manager.remove(task.id)
+    assert proc.kill.call_count == 1 and proc in manager._extractor_stopping
+
+    manager.stop_extractors_for_shutdown()
+    proc.finish(-9)  # a callback after Qt teardown must find nothing attached
+
+    assert work.path.exists() and manager._extractor_stopping == {}
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == [1]
+
+
+def test_windows_quit_spends_one_budget_however_many_stops_stall(manager, windows_tree, monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    events = _diag_events(monkeypatch)
+    created = []
+
+    class Stalled:
+        def __init__(self, argv, **kwargs):
+            created.append(argv)
+
+        def wait(self, timeout=None):
+            clock.now += timeout  # the whole wait is spent
+            raise subprocess.TimeoutExpired("taskkill", timeout)
+
+    monkeypatch.setattr(queue.subprocess, "Popen", Stalled)
+    launchers = []
+    for number in range(16):  # the most the settings allow at once
+        launcher = queue.QProcess(manager)
+        launcher.start("yt-dlp", [])
+        monkeypatch.setattr(launcher, "processId", lambda number=number: 5000 + number)
+        launcher.kill = Mock()
+        manager._extractor_procs[100 + number] = launcher
+        launchers.append(launcher)
+
+    manager.stop_extractors_for_shutdown()
+
+    assert len(created) == 16 and all(launcher.kill.call_count == 1 for launcher in launchers)
+    assert clock.now - 1000.0 <= queue._EXTRACTOR_SHUTDOWN_SECONDS
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == [16]
+
+
+@pytest.mark.parametrize("retry", ["confirmed", "failed"])
+@pytest.mark.parametrize("action", ["remove", "pause"])
+def test_windows_tree_stop_that_never_settles_ends_unconfirmed(
+    manager, running, windows_tree, monkeypatch, action, retry
+):
+    task, proc = running
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 1
+    waiting = manager.tasks[manager.add_url(URL + "&next", source_type="video")]
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    timers = []
+    monkeypatch.setattr(queue.QTimer, "singleShot", lambda ms, callback: timers.append((ms, callback)))
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"a writer may still own this")
+    getattr(manager, action)(task.id)
+    queue.QProcess.instances[1].kill = Mock()  # termination stays pending, as it can behind I/O
+    assert proc in manager._extractor_stopping
+
+    for ms, callback in sorted(t for t in timers if t[0] >= 5000):
+        callback()
+
+    assert [ms for ms, _ in timers if ms >= 5000] == [5000, 5000 + queue._EXTRACTOR_STOP_GRACE_MS]
+    assert len(events("stop_unconfirmed")) == 1 and not events("work_cleanup")
+    assert (work.path / "movie.temp.mp4").exists()
+    # The queue operation is over, but the live launcher is still owned: quit must find it again.
+    assert proc in manager._extractor_stopping
+    if action == "pause":
+        assert task.status == "paused" and task.id not in manager._extractor_paused_work
+        assert task.id not in manager._extractor_work  # not reusable: a writer may still use it
+    else:
+        assert waiting.status == "active"
+
+    others = len(manager._extractor_procs)  # the queue moved on: its run belongs to quit as well
+    windows_tree.outcome.code = 0 if retry == "confirmed" else 1  # what quit's own taskkill then finds
+    manager.stop_extractors_for_shutdown()
+
+    confirmed = retry == "confirmed"
+    assert [c.argv[-1] for c in windows_tree.calls if c.argv[-1] == "4242"] == ["4242"]
+    assert proc.kill.call_count == (1 if confirmed else 2)  # the 5 s force-kill, and quit's own if unconfirmed
+    # A later confirmation may clean what the stalled stop kept (a paused run's directory included); a failure never does.
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == ([others] if confirmed else [1 + others])
+    assert (work.path / "movie.temp.mp4").exists() != confirmed and manager._extractor_stopping == {}
+
+
+@pytest.mark.parametrize("failure", ["exit_code", "failed_start"])
+@pytest.mark.parametrize("helper_result", [0, 1, None], ids=["helper_ended_it", "helper_failed", "helper_pending"])
+def test_windows_quit_trusts_the_stop_underway_when_its_own_taskkill_fails(
+    manager, running, windows_tree, monkeypatch, failure, helper_result
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    manager.remove(task.id)
+    helper = queue.QProcess.instances[1]
+    helper.finishes_with = helper_result  # what the first taskkill reports when quit waits for it
+    windows_tree.outcome.code, windows_tree.outcome.start_error = 1, failure == "failed_start"
+
+    manager.stop_extractors_for_shutdown()
+
+    ended = helper_result == 0
+    assert work.path.exists() != ended
+    assert [r["fields"]["runs"] for r in events("shutdown_unconfirmed")] == ([] if ended else [1])
+    assert proc.kill.call_count == int(not ended)
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["pause", "pause_then_remove"])
+@pytest.mark.parametrize("launcher_first", [False, True], ids=["helper_first", "launcher_first"])
+def test_windows_failed_pause_stop_reports_the_directory_it_kept_whatever_ends_first(
+    manager, running, windows_tree, monkeypatch, remove, launcher_first
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    manager.pause(task.id)
+    if remove:
+        manager.remove(task.id)  # detaches the pending pause's directory
+    helper = queue.QProcess.instances[1]
+
+    for ending in ((lambda: proc.finish(-9), lambda: helper.finish(1)) if launcher_first
+                   else (lambda: helper.finish(1), lambda: proc.finish(-9))):
+        ending()
+
+    assert work.path.exists() and manager._extractor_stopping == {}
+    assert [r["fields"]["work_kept"] for r in events("stop_unconfirmed")] == [True]
+    assert task.id not in manager._extractor_paused_work and not events("work_cleanup")
+
+
+def test_windows_quit_makes_no_cleanup_attempt_after_the_deadline_even_if_a_sleep_overruns(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + queue._EXTRACTOR_SHUTDOWN_SECONDS + 1)))
+    state, cleanup = _busy(10 ** 6)
+    monkeypatch.setattr(queue, "cleanup_work_directory", cleanup)
+    work = manager._extractor_work[task.id]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert state.calls == 1 and work.path.exists()
+    assert [r["fields"]["result"] for r in events("work_cleanup")] == ["retained"]
+
+
+def test_windows_stall_that_delays_the_helpers_result_does_not_turn_a_finished_stop_into_a_failure(
+    manager, running, windows_tree, monkeypatch
+):
+    # Seen natively: the GUI thread was blocked for ~48 s (a synchronous aria2 call behind a disk stall).
+    # The stop had long succeeded, but the 5 s and 7 s timers ran before Qt delivered the helper's result.
+    task, proc = running
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 1
+    waiting = manager.tasks[manager.add_url(URL + "&next", source_type="video")]
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    timers = []
+    monkeypatch.setattr(queue.QTimer, "singleShot", lambda ms, callback: timers.append((ms, callback)))
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.temp.mp4").write_bytes(b"merge in progress")
+    manager.remove(task.id)
+    helper = queue.QProcess.instances[1]
+    helper.finishes_with, proc.finishes_with = 0, -9  # both finished long ago, their signals still queued
+
+    for _ms, callback in sorted(t for t in timers if t[0] >= 5000):
+        callback()
+
+    assert not events("stop_unconfirmed") and not work.path.exists()
+    assert waiting.status == "active" and manager._extractor_stopping == {}
+
+
+def _two_runs(manager, monkeypatch):
+    """Two active launchers, each with a directory of its own."""
+    first, first_proc = next(iter(manager._extractor_procs.items()))
+    first_proc = _launcher(monkeypatch, first_proc, pid=4242)
+    _sync_spawn(_running(manager))
+    manager.settings.max_concurrent = 2
+    second = manager.tasks[manager.add_url(URL + "&second", source_type="video")]
+    manager._launch(second)
+    second_proc = _launcher(monkeypatch, manager._extractor_procs[second.id], pid=777)
+    return [(manager._extractor_work[tid], tid) for tid in (first, second.id)], (first_proc, second_proc)
+
+
+def test_windows_quit_settles_every_stop_before_it_cleans_any_directory(
+    manager, running, windows_tree, monkeypatch
+):
+    works, _procs = _two_runs(manager, monkeypatch)
+    order = []
+    wait = queue.subprocess.Popen.wait
+    monkeypatch.setattr(queue.subprocess.Popen, "wait", lambda self, timeout=None: (
+        order.append(("stop", self.argv[-1])), wait(self, timeout))[1])
+    clean = queue.cleanup_work_directory
+    monkeypatch.setattr(queue, "cleanup_work_directory", lambda work: (order.append(("clean", work.path.name)), clean(work))[1])
+
+    manager.stop_extractors_for_shutdown()
+
+    assert order == [("stop", "4242"), ("stop", "777")] + [("clean", w.path.name) for w, _ in works]
+    assert not any(w.path.exists() for w, _ in works)
+
+
+def test_windows_quit_cleans_within_the_allowance_it_has_left_and_keeps_the_rest(
+    manager, running, windows_tree, monkeypatch
+):
+    works, _procs = _two_runs(manager, monkeypatch)
+    events = _diag_events(monkeypatch)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now,
+        sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    clean = queue.cleanup_work_directory
+
+    def slow_cleanup(work):  # one call that runs past the allowance cannot be interrupted
+        clean(work)
+        clock.now += queue._EXTRACTOR_SHUTDOWN_SECONDS + 1
+
+    monkeypatch.setattr(queue, "cleanup_work_directory", slow_cleanup)
+
+    manager.stop_extractors_for_shutdown()
+
+    assert [w.path.exists() for w, _ in works] == [False, True]  # nothing new is begun once it is spent
+    assert [r["fields"]["result"] for r in events("work_cleanup")] == ["success", "retained"]
+
+
+def test_windows_directory_is_not_reused_while_its_earlier_stop_is_unsettled(
+    manager, running, windows_tree, monkeypatch
+):
+    # The tree stop succeeded but the launcher is still unreaped when the stop is given up on.
+    task, proc = running
+    _sync_spawn(_running(manager))
+    _launcher(monkeypatch, proc)
+    timers = []
+    monkeypatch.setattr(queue.QTimer, "singleShot", lambda ms, callback: timers.append((ms, callback)))
+    old = manager._extractor_work[task.id]
+    (old.path / "movie.fvideo.mp4").write_bytes(b"downloaded")
+    manager.pause(task.id)
+    queue.QProcess.instances[1].finish(0)
+    for _ms, callback in sorted(t for t in timers if t[0] >= 5000):
+        callback()
+
+    assert task.status == "paused" and task.id not in manager._extractor_paused_work
+    manager.resume(task.id)  # nothing may reuse the directory: it gets a fresh private one
+    new = manager._extractor_work[task.id]
+    assert new.path != old.path and (old.path / "movie.fvideo.mp4").exists()
+    newer = _launcher(monkeypatch, manager._extractor_procs[task.id], pid=5151)
+    (new.path / "movie.fvideo.mp4").write_bytes(b"newer run still writing")
+    windows_tree.outcome.code = 1
+    manager.pause(task.id)  # its own stop fails
+    queue.QProcess.instances[-1].finish(1)
+    newer.finish(-9)
+    assert task.id not in manager._extractor_work and new.path.exists()
+    cleaned = []
+    clean = queue.cleanup_work_directory
+    monkeypatch.setattr(queue, "cleanup_work_directory", lambda work: (cleaned.append(work), clean(work))[1])
+
+    manager.stop_extractors_for_shutdown()
+
+    # The earlier stop is confirmed and owns only its own directory; the newer run's is never touched.
+    assert cleaned == [old] and not old.path.exists() and new.path.exists()
+
+
+def test_windows_confirmed_pause_with_everything_settled_still_reuses_its_directory(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _sync_spawn(_running(manager))
+    _launcher(monkeypatch, proc)
+    work = manager._extractor_work[task.id]
+    (work.path / "movie.fvideo.mp4").write_bytes(b"downloaded")
+    manager.pause(task.id)
+    queue.QProcess.instances[1].finish(0)
+    proc.finish(-9)
+
+    assert task.id in manager._extractor_paused_work and manager._extractor_stopping == {}
+    manager.resume(task.id)
+
+    assert manager._extractor_work[task.id] == work and (work.path / "movie.fvideo.mp4").exists()
+
+
+def test_windows_cleanup_retry_is_not_begun_once_the_allowance_ran_out_during_the_attempt(
+    manager, running, windows_tree, monkeypatch
+):
+    task, proc = running
+    _launcher(monkeypatch, proc)
+    events = _diag_events(monkeypatch)
+    clock = SimpleNamespace(now=1000.0, sleeps=0)
+
+    def sleep(seconds):
+        clock.sleeps += 1
+        clock.now += seconds
+
+    monkeypatch.setattr(queue, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, time=lambda: clock.now, sleep=sleep))
+    state, cleanup = _busy(10 ** 6)
+
+    def slow_busy(work):  # a deletion that starts in time, runs past the deadline, then reports busy files
+        clock.now += queue._EXTRACTOR_SHUTDOWN_SECONDS + 0.2
+        cleanup(work)
+
+    monkeypatch.setattr(queue, "cleanup_work_directory", slow_busy)
+    work = manager._extractor_work[task.id]
+
+    manager.stop_extractors_for_shutdown()
+
+    assert state.calls == 1 and clock.sleeps == 0 and work.path.exists()
+    assert [r["fields"]["result"] for r in events("work_cleanup")] == ["retained"]

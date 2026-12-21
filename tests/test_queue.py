@@ -4588,6 +4588,8 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
 def test_retire_extractor_deduplicates_active_and_pending_process(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     work_path = _extractor_private_path(proc).parent
@@ -4633,8 +4635,10 @@ def test_fake_extractor_removal_while_paused_cleans_preserved_work(
 
 
 def test_fake_extractor_active_removal_and_terminal_failure_clean_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     removed, removed_proc = _start_extractor(queue, fake_process, tmp_path, "removed.mp4")
     removed_work = _extractor_private_path(removed_proc).parent
@@ -7729,8 +7733,10 @@ def test_an_adopted_external_aria2_download_has_no_deletion_authority(
 
 
 def test_removing_an_extractor_task_keeps_its_existing_behaviour(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     task.status = "active"
