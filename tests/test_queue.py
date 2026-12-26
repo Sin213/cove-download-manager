@@ -3552,7 +3552,7 @@ def _hls_private_path(proc):
 
 _EXTRACTOR_TEMPLATE = os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s")
 _EXTRACTOR_PROGRESS = [
-    "--progress", "--print", "before_dl:__COVE_SIZE__:%(filesize,filesize_approx)j",
+    "--abort-on-unavailable-fragments", "--progress", "--print", "before_dl:__COVE_SIZE__:%(filesize,filesize_approx)j",
     "--progress-template",
     "download:__COVE_PROGRESS__:%(progress.status)s\t%(progress.downloaded_bytes)s\t"
     "%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t"
@@ -11572,8 +11572,8 @@ def test_s08b1_database_untouched(queue_env, tmp_path, monkeypatch, legacy_cooki
         for cookie in _S08B1_SHAPES:
             _row(conn, cookies=cookie, created_at=1234.5)
     before = _s08b1_database_snapshot(path)
-    assert before[1] == (10,)
-    assert len(db._MIGRATIONS) == 10
+    assert before[1] == (11,)
+    assert len(db._MIGRATIONS) == 11
     traced = []
     original_connect = sqlite3.connect
 

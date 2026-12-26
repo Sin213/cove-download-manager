@@ -204,6 +204,30 @@ def _video_unavailable_message(height: int, container: str) -> str:
     )
 
 
+_NO_AUDIO = "Cove found no audio it can download at this address."
+
+
+def _audio_conversion_message(fmt: str) -> str:
+    from .extractor import AUDIO_LABELS
+
+    return (
+        f"Cove could not save this audio as {AUDIO_LABELS[fmt]}, so nothing was kept. "
+        "Add it again with another audio format."
+    )
+
+
+def _audio_failure_message(fmt: str, output: str, exit_code: int) -> str:
+    """Explain a failed audio-only run; engine text is matched but never repeated."""
+    if "Requested format is not available" in output or "unable to obtain file audio codec" in output:
+        return _NO_AUDIO
+    if "Postprocessing" in output:
+        return _audio_conversion_message(fmt)
+    return (
+        f"The audio could not be downloaded (yt-dlp exit code {exit_code}). "
+        "The site may require sign-in or block downloads."
+    )
+
+
 def _video_error_facts(exc: BaseException) -> dict:
     """Keep numeric OS codes across wrappers without formatting any exception."""
     facts = {"error_type": type(exc).__name__}
@@ -269,6 +293,11 @@ VIDEO_FORMAT_UNREADABLE = (
     "The saved video format for this download could not be read, so it was not started. "
     "Add the video again to choose a format."
 )
+AUDIO_CHOICE_UNREADABLE = (
+    "The saved audio format for this download could not be read, so it was not started. "
+    "Add the video again to choose an audio format."
+)
+_AUDIO_FFMPEG_MISSING = "FFmpeg is required to save audio. Install FFmpeg, then retry this download."
 
 
 def _checked_video_height(value) -> int:
@@ -287,6 +316,28 @@ def _checked_video_container(value) -> str:
     if type(value) is not str or not (value == "" or value in VIDEO_CONTAINERS):
         raise ValueError("Invalid video format")
     return value
+
+
+def _checked_audio_choice(value, height: int = 0, container: str = "") -> str:
+    """A chosen audio-only output, or "" for a video. Anything else is refused.
+
+    An audio download has no picture, so a video choice next to it is a mistake
+    rather than something to drop quietly.
+    """
+    from .extractor import AUDIO_CHOICES
+
+    if type(value) is not str or not (value == "" or value in AUDIO_CHOICES):
+        raise ValueError("Invalid audio choice")
+    if value and (height or container):
+        raise ValueError("An audio download cannot have a video choice")
+    return value
+
+
+def _chosen_extension(container: str, audio_choice: str) -> str:
+    """The file extension an explicit choice promises, or "" when Auto promises none."""
+    from .extractor import AUDIO_CHOICES
+
+    return AUDIO_CHOICES[audio_choice][0] if audio_choice else container
 
 
 # The stem of every file the extractor writes into its private work directory.
@@ -309,9 +360,9 @@ def _final_output_present(work, container: str) -> bool:
     return True
 
 
-def _video_placeholder(container: str = "") -> str:
+def _video_placeholder(container: str = "", audio_choice: str = "") -> str:
     """The provisional name shown before the title is known; the real file sets the suffix."""
-    return f"video.{container or 'mp4'}"
+    return f"{'audio' if audio_choice else 'video'}.{_chosen_extension(container, audio_choice) or 'mp4'}"
 
 
 @dataclass(frozen=True)
@@ -356,12 +407,15 @@ class PreparedDownload:
     video_height: int = 0
     # Output container chosen in the same dialog; "" is Auto.
     video_container: str = ""
+    # Audio-only output chosen in the same dialog; "" downloads the video.
+    audio_choice: str = ""
 
     def __post_init__(self) -> None:
         if type(self.browser_cookies_seen) is not bool:
             raise TypeError("browser_cookies_seen must be a bool")
         _checked_video_height(self.video_height)
         _checked_video_container(self.video_container)
+        _checked_audio_choice(self.audio_choice, self.video_height, self.video_container)
 
 
 class _P2PConsentGrant:
@@ -724,6 +778,7 @@ MAGNET_WORKSPACE_PREFIX = "cove-magnet-metadata-"
 # Transient display phases, never database statuses.
 PHASE_METADATA = "metadata"
 PHASE_MERGING = "merging"
+PHASE_CONVERTING = "converting"
 PHASE_PAUSING = "pausing"
 PHASE_PREPARING = "preparing"
 
@@ -912,6 +967,7 @@ def _task_from_persisted_row(row) -> "DownloadTask":
         debrid_file_id=_row_get(row, "debrid_file_id", "") or "",
         video_height=_stored_video_height(row),
         video_container=_stored_video_container(row),
+        audio_choice=_stored_audio_choice(row),
     )
 
 
@@ -929,6 +985,21 @@ def _stored_video_container(row) -> str:
         return _checked_video_container(value)
     except ValueError:
         raise VideoFormatUnreadable from None
+
+
+def _stored_audio_choice(row) -> str:
+    try:
+        choice = _checked_audio_choice(
+            _row_get(row, "audio_choice", ""), _stored_video_height(row), _stored_video_container(row))
+    except ValueError:
+        raise AudioChoiceUnreadable from None
+    if choice and (_row_get(row, "source_type", ""), _row_get(row, "backend", "")) != (SOURCE_VIDEO, "yt-dlp"):
+        raise AudioChoiceUnreadable  # nothing else would honour it
+    return choice
+
+
+class AudioChoiceUnreadable(Exception):
+    """A saved audio choice that cannot be read; a video must not be downloaded instead."""
 
 
 class VideoQualityUnreadable(Exception):
@@ -1008,6 +1079,9 @@ class DownloadTask:
     # Output container the user chose ("mp4", "mkv" or "webm"); "" is Auto.
     # Persisted by the v10 schema and never changed after the task is created.
     video_container: str = ""
+    # Audio-only output the user chose (a key of extractor.AUDIO_CHOICES); "" is a
+    # video. Persisted by the v11 schema and never changed after the task is created.
+    audio_choice: str = ""
     # Transient debrid state, deliberately absent from the 'downloads'
     # table and from _task_from_persisted_row. `resolved_url` is a
     # short-lived secret on the provider's delivery node: it is handed to
@@ -1364,6 +1438,7 @@ class QueueManager(QObject):
         unreadable: list[int] = []
         unreadable_quality: list[int] = []
         unreadable_format: list[int] = []
+        unreadable_audio: list[int] = []
         for row in rows:
             try:
                 t = _task_from_persisted_row(row)
@@ -1372,6 +1447,9 @@ class QueueManager(QObject):
                 continue
             except VideoFormatUnreadable:
                 unreadable_format.append(row["id"])
+                continue
+            except AudioChoiceUnreadable:
+                unreadable_audio.append(row["id"])
                 continue
             except TorrentError:
                 # The row says some files were chosen but no longer says
@@ -1416,6 +1494,14 @@ class QueueManager(QObject):
                     (VIDEO_FORMAT_UNREADABLE, time.time(), tid),
                 )
             self._diag("queue", "video_format_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_audio:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (AUDIO_CHOICE_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "audio_choice_unreadable", "ERROR", task_id=tid)
 
     # aria2 download status -> Cove task status. "waiting" is omitted on
     # purpose: a waiting download has a gid but isn't polled by _poll_active,
@@ -1807,6 +1893,7 @@ class QueueManager(QObject):
         selected_files=None,
         video_height: int = 0,
         video_container: str = "",
+        audio_choice: str = "",
     ) -> Optional[int]:
         """Add one URL to the queue.
 
@@ -1841,6 +1928,7 @@ class QueueManager(QObject):
             selected_files=selected_files,
             video_height=video_height,
             video_container=video_container,
+            audio_choice=audio_choice,
         )
         if prepared is None:
             return None
@@ -1866,6 +1954,7 @@ class QueueManager(QObject):
         selected_files=None,
         video_height: int = 0,
         video_container: str = "",
+        audio_choice: str = "",
     ) -> Optional[PreparedDownload]:
         """Classify one URL and compute its task specification.
 
@@ -1923,6 +2012,14 @@ class QueueManager(QObject):
             return None
         if video_container and not dedicated_video:
             self.error.emit("A video format can only be chosen for a video download.")
+            return None
+        try:
+            audio_choice = _checked_audio_choice(audio_choice, video_height, video_container)
+        except ValueError:
+            self.error.emit("Choose a valid audio format.")
+            return None
+        if audio_choice and not dedicated_video:
+            self.error.emit("Audio only can only be chosen for a video download.")
             return None
         if dedicated_video:
             from .extractor import is_single_http_url
@@ -1993,7 +2090,7 @@ class QueueManager(QObject):
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()
             if source_type == SOURCE_VIDEO:
-                stem = "video"
+                stem = "audio" if audio_choice else "video"
             elif requested_name:
                 stem = (
                     media_requested_stem(requested_name) if media_page
@@ -2010,9 +2107,9 @@ class QueueManager(QObject):
             else:
                 path_part = urlparse(url).path.rsplit("/", 1)[-1]
                 stem = path_part.rsplit(".", 1)[0] if "." in path_part else "video"
-            suffix = f".{video_container or 'mp4'}"
+            suffix = f".{_chosen_extension(video_container, audio_choice) or 'mp4'}"
             filename = media_output_filename(stem, suffix) if media_page else f"{stem}{suffix}"
-            category = "Videos"
+            category = "Music" if audio_choice else "Videos"
         else:
             category = categorize(url)
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
@@ -2048,6 +2145,7 @@ class QueueManager(QObject):
             selected_files=selection,
             video_height=video_height,
             video_container=video_container,
+            audio_choice=audio_choice,
         )
 
     def commit_prepared(
@@ -2082,6 +2180,7 @@ class QueueManager(QObject):
             debrid_route=prepared.debrid_route,
             video_height=prepared.video_height,
             video_container=prepared.video_container,
+            audio_choice=prepared.audio_choice,
         )
         t.browser_cookies_seen = prepared.browser_cookies_seen
         with db.connect() as conn:
@@ -2092,8 +2191,8 @@ class QueueManager(QObject):
                      created_at, category, backend, filename,
                      referrer, user_agent,
                      source_type, info_hash, torrent_name, torrent_path,
-                     selected_files, debrid_route, video_height, video_container)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     selected_files, debrid_route, video_height, video_container, audio_choice)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     prepared.url,
@@ -2115,6 +2214,7 @@ class QueueManager(QObject):
                     prepared.debrid_route,
                     prepared.video_height,
                     prepared.video_container,
+                    prepared.audio_choice,
                 ),
             )
             t.id = cur.lastrowid
@@ -4439,7 +4539,13 @@ class QueueManager(QObject):
                             self._maybe_start_next()
                         return
                     t.phase = ""
-                    if tree_confirmed:
+                    if tree_confirmed and t.audio_choice:
+                        # The engine continues a partial file purely by its name, and by the
+                        # time this resumes the site may offer another source. Nothing can
+                        # show that the bytes still belong together, so audio starts again.
+                        self._extractor_work.pop(tid, None)
+                        self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(True))
+                    elif tree_confirmed:
                         self._extractor_paused_work.add(tid)
                     else:
                         # The launcher alone exited. A surviving worker may
@@ -4786,7 +4892,7 @@ class QueueManager(QObject):
                 self._spawn(self.rpc.remove, t.gid, on_fail=lambda *_: None)
                 t.gid = None
             if t.status == "error" and t.source_type == SOURCE_VIDEO:
-                t.filename = _video_placeholder(t.video_container)
+                t.filename = _video_placeholder(t.video_container, t.audio_choice)
             if t.backend == "yt-dlp":
                 t.completed_bytes = t.total_bytes = 0
                 t.reset_display_progress()
@@ -6018,10 +6124,20 @@ class QueueManager(QObject):
                     'Update yt-dlp and its dependencies, or select "Any interface" under Settings → BitTorrent.',
                 )
                 return
+        if t.audio_choice:
+            from .hls import resolve_ffmpeg
+
+            if not resolve_ffmpeg():
+                # The engine would only notice after transferring everything.
+                self._diag_task_failed(t, "audio_ffmpeg_missing")
+                self._fail_task(t.id, _AUDIO_FFMPEG_MISSING)
+                return
 
         video = t.source_type == SOURCE_VIDEO
         use_media_suffix = video or _is_media_page_url(t.url)
-        requested = t.filename or _video_placeholder(t.video_container)
+        # What an explicit choice promises the finished file to be; "" when Auto.
+        extension = _chosen_extension(t.video_container, t.audio_choice)
+        requested = t.filename or _video_placeholder(t.video_container, t.audio_choice)
         try:
             requested = validate_public_filename(requested)
         except OutputPathError as exc:
@@ -6067,6 +6183,7 @@ class QueueManager(QObject):
             user_agent=t.user_agent,
             **({"height": t.video_height} if t.video_height else {}),
             **({"container": t.video_container} if t.video_container else {}),
+            **({"audio": t.audio_choice} if t.audio_choice else {}),
         )
 
         proc = QProcess(self)
@@ -6112,7 +6229,7 @@ class QueueManager(QObject):
                 if title is not None:
                     title_seen = True
                     t.filename = media_output_filename(
-                        video_title_stem(title), f".{t.video_container or 'mp4'}")
+                        video_title_stem(title), f".{extension or 'mp4'}")
                     self.task_changed.emit(t.id)
                     return
             final_path = parse_ytdlp_final_path(line)
@@ -6124,8 +6241,8 @@ class QueueManager(QObject):
                 return
             if "combined" in info:
                 combined = info["combined"] or combined
-            elif info["status"] == PHASE_MERGING:
-                t.phase = PHASE_MERGING
+            elif info["status"] in (PHASE_MERGING, PHASE_CONVERTING):
+                t.phase = info["status"]
                 t.download_speed = 0
             else:
                 # Each stream starts at zero. Retain its last measurement exactly
@@ -6238,7 +6355,7 @@ class QueueManager(QObject):
                     published, identity, published_size = self._publish_extractor_output(
                         work, reported, t.filename if video else requested,
                         use_media_suffix=use_media_suffix, video=video,
-                        container=t.video_container if video else "",
+                        container=extension if video else "",
                     )
                 except (OSError, OutputPathError) as exc:
                     t.completed_bytes = t.total_bytes = 0
@@ -6247,7 +6364,11 @@ class QueueManager(QObject):
                     if not video:
                         self._cleanup_engine_work(work, task_id=t.id)
                     t.status = "error"
-                    if isinstance(exc, _WrongContainerError):
+                    if t.audio_choice and isinstance(exc, (_WrongContainerError, _UnplayableVideoError)):
+                        t.error = _audio_conversion_message(extension)
+                    elif t.audio_choice:
+                        t.error = "Could not publish the downloaded audio."
+                    elif isinstance(exc, _WrongContainerError):
                         t.error = _video_conversion_message(t.video_container)
                     elif isinstance(exc, _UnplayableVideoError):
                         t.error = "The address did not give a playable video file."
@@ -6290,7 +6411,9 @@ class QueueManager(QObject):
                         'Update yt-dlp or select "Any interface" under Settings → BitTorrent.'
                     )
                 else:
-                    if video and (t.video_height or t.video_container) and (
+                    if t.audio_choice:
+                        t.error = _NO_AUDIO if unsupported else _audio_failure_message(extension, output, exit_code)
+                    elif video and (t.video_height or t.video_container) and (
                         "Requested format is not available" in output
                     ):
                         t.error = _video_unavailable_message(t.video_height, t.video_container)
@@ -6388,7 +6511,7 @@ class QueueManager(QObject):
         ):
             return
         if t.status == "error" and t.source_type == SOURCE_VIDEO:
-            t.filename = _video_placeholder(t.video_container)
+            t.filename = _video_placeholder(t.video_container, t.audio_choice)
         t.status = "active"
         t.error = None
         # Every fresh attempt - a retry, a force-start, a resume that has to

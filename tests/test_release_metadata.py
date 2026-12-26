@@ -153,6 +153,13 @@ def test_requests_security_floor_across_dependency_surfaces():
     assert not failures, "\n".join(failures)
 
 
+@pytest.mark.parametrize("name", ("requirements.txt", "pyproject.toml", "build/recipe/requirements.txt", "build.sh"))
+def test_the_engine_can_decrypt_segments_itself(name):
+    """Without this library yt-dlp gives AES-128 streams to FFmpeg, which hides missing segments."""
+    text = (ROOT / name).read_text(encoding="utf-8")
+    assert len(re.findall(r'^\s*"?pycryptodomex>=', text, re.MULTILINE)) == 1
+
+
 @pytest.mark.parametrize("surface", DEPENDENCY_SURFACES)
 @pytest.mark.parametrize("minimum", ("2.32.3", "2.34.2"))
 def test_requests_floor_rejects_unapproved_minimum(surface, minimum):

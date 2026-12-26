@@ -32,6 +32,7 @@ cat > "$STAGED_RECIPE/requirements.txt" <<EOF
 PySide6>=6.5
 requests>=2.32.4
 yt-dlp>=2025.1.0
+pycryptodomex>=3.20
 ${HERE}
 EOF
 # Refresh bundled icon — once into the staged recipe (for python-appimage's

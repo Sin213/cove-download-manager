@@ -187,6 +187,12 @@ _MIGRATIONS = [
     [
         "ALTER TABLE downloads ADD COLUMN video_container TEXT NOT NULL DEFAULT ''",
     ],
+    # v10 -> v11: the audio-only output a user chose ("mp3-320", "m4a", ...).
+    # Additive; '' means not audio-only, which every existing row keeps. The v3
+    # convert_mp3 flag belongs to a removed feature and is not consulted.
+    [
+        "ALTER TABLE downloads ADD COLUMN audio_choice TEXT NOT NULL DEFAULT ''",
+    ],
 ]
 
 

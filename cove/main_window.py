@@ -86,6 +86,7 @@ from .queue import (
     MAGNET_P2P_CONSENT_DECLINED,
     P2P_ALLOW,
     P2P_NEEDS_CONSENT,
+    PHASE_CONVERTING,
     PHASE_MERGING,
     PHASE_METADATA,
     PHASE_PAUSING,
@@ -2340,9 +2341,11 @@ class MainWindow(QMainWindow):
             return
         # Auto is the absence of a choice, so it adds the same request as before.
         height, container = dlg.get_video_height(), dlg.get_video_container()
+        audio = dlg.get_audio_choice()
         options = {
             **({"video_height": height} if height else {}),
             **({"video_container": container} if container else {}),
+            **({"audio_choice": audio} if audio else {}),
         }
         self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO, **options)
 
@@ -3025,6 +3028,9 @@ def task_status_label(task) -> str:
         return "Fetching metadata"
     if task.status == "active" and getattr(task, "phase", "") == PHASE_MERGING:
         return "Merging"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_CONVERTING:
+        # M4A and Opus normally take the site's own audio out unchanged.
+        return "Converting" if task.audio_choice.startswith("mp3") else "Extracting"
     if task.status == "active" and getattr(task, "phase", "") == PHASE_PAUSING:
         return "Pausing"
     if task.status == "active" and getattr(task, "phase", "") == PHASE_PREPARING:

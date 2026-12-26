@@ -21,6 +21,7 @@ _CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 PROGRESS_MARKER = "__COVE_PROGRESS__:"
 SIZE_MARKER = "__COVE_SIZE__:"
 POSTPROCESS_MARKER = "__COVE_POSTPROCESS__:"
+_POSTPROCESS_STATUS = {"Merger started": "merging", "ExtractAudio started": "converting"}
 MAX_PROGRESS_LINE = 32768
 FINAL_PATH_MARKER = "__COVE_FINAL_FILE__:"
 TITLE_MARKER = "__COVE_TITLE__:"
@@ -33,6 +34,24 @@ MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT = 32, 16384
 # Output containers a user can ask for. "" is Auto: the engine's own choice.
 VIDEO_CONTAINERS = ("mp4", "mkv", "webm")
 CONTAINER_LABELS = {"mp4": "MP4", "mkv": "MKV", "webm": "WebM"}
+# Audio-only downloads a user can ask for, as (file format, kbps). One value holds
+# both, so a format can never be paired with another format's bitrate. M4A and Opus
+# copy compatible audio untouched. Their bitrate is only a target for when it must be
+# encoded: the source and the encoder may give less, and "Best available" promises no number.
+AUDIO_CHOICES = {
+    "mp3-320": ("mp3", 320),
+    "mp3-256": ("mp3", 256),
+    "mp3-192": ("mp3", 192),
+    "mp3-128": ("mp3", 128),
+    "m4a": ("m4a", 256),
+    "opus": ("opus", 192),
+}
+AUDIO_LABELS = {"mp3": "MP3", "m4a": "M4A", "opus": "Opus"}
+# Suffixes that mean audio when a site reports no codecs, as listed by yt-dlp.
+_AUDIO_SUFFIXES = (
+    "3ga|aac|ac3|adts|aiff?|alac|ape|au|dts|f4a|f4b|flac|m4a|m4b|m4r|mka|mp1|mp2|mp3|mp4a|"
+    "mpa|mpga|oga|ogg|ogx|opus|ra|shn|spx|vorbis|wav|weba|wma"
+)
 # Codec families each container can carry by stream copy, as (video, audio).
 # Matroska takes any. Cove does not rank compatible audio codecs: yt-dlp does.
 # "mp4a" is the MPEG-4 audio family, but a few of its object types are codecs
@@ -243,6 +262,57 @@ def container_format_selector(
     return "/".join(choices)
 
 
+def audio_format_selector(fmt: str, *, direct_only: bool = False) -> str:
+    """The source for an audio-only download of `fmt`. No video choice applies to it.
+
+    An audio-only stream always comes first, so video is transferred only when the
+    site has nothing else. Audio that can be copied into `fmt` is preferred. A video
+    known to be silent is never a candidate; one whose codecs are not reported is.
+    `ba` needs the site to say there is no video, so a file without reported codecs
+    is recognised as audio by its suffix, unless a video codec or a picture size is known.
+    """
+    protocol = "[protocol~='^https?$']" if direct_only else ""
+    codec = {"m4a": "[acodec~='^(mp4a|aac)']", "opus": "[acodec~='^opus']"}.get(fmt, "")
+    audible = "[acodec!=?none]"
+    audio_file = f"[ext~='(?i)^({_AUDIO_SUFFIXES})$'][vcodec=?none][height<?1][width<?1]"
+    choices = [
+        f"ba{protocol}", f"b{audio_file}{protocol}",
+        f"b[height<=1080]{audible}{protocol}", f"b{audible}{protocol}",
+    ]
+    if codec:
+        choices.insert(2, f"b[height<=1080]{codec}{protocol}")
+        choices.insert(0, f"ba{codec}{protocol}")
+    return "/".join(choices)
+
+
+def _audio_extraction_options(audio: str) -> list[str]:
+    """Have the engine leave exactly one file, holding only the chosen audio."""
+    fmt, kbps = AUDIO_CHOICES[audio]
+    # The engine reads the codec of the first audio stream, but FFmpeg on its own
+    # takes the one with the most channels: make both mean the same stream.
+    # A track that holds no sound at all would otherwise succeed with an empty file.
+    output = "-map 0:a:0 -abort_on empty_output"
+    if fmt == "mp3":
+        # MP3 cannot go above 160 kbps at low sample rates. Copied audio keeps its own.
+        output += " -ar 48000"
+        if kbps < 320:
+            # The engine copies audio that is already MP3, whatever its bitrate. That is
+            # right for the top bitrate, where encoding again could only lose quality,
+            # but a smaller file that was asked for has to be encoded.
+            output += f" -acodec libmp3lame -b:a {kbps}k"
+    elif fmt == "opus":
+        # libopus refuses some surround layouts. Copied audio keeps its channels.
+        output += " -ac 2"
+    return [
+        "--extract-audio", "--audio-format", fmt, "--audio-quality", f"{kbps}K",
+        "--postprocessor-args", f"ExtractAudio+ffmpeg_o:{output}",
+        # A source that already has the requested suffix is otherwise accepted as it
+        # is, whatever is inside. Under another suffix it always goes through FFmpeg,
+        # and only FFmpeg ever creates a file with the final one.
+        "--replace-in-metadata", "video:ext", f"(?i)^({'|'.join(AUDIO_LABELS)})$", "mka",
+    ]
+
+
 def ytdlp_command(
     url: str,
     output_template: str,
@@ -255,9 +325,12 @@ def ytdlp_command(
     print_title: bool = False,
     height: int = 0,
     container: str = "",
+    audio: str = "",
 ) -> list[str]:
     if container and container not in VIDEO_CONTAINERS:
         raise ValueError("Invalid video container")
+    if audio and (audio not in AUDIO_CHOICES or height or container):
+        raise ValueError("Invalid audio choice")
     cmd = [executable or resolve_ytdlp() or "yt-dlp"]
     scope, url = _ytdlp_scope(url, source_address, print_title)
     cmd += scope
@@ -273,6 +346,9 @@ def ytdlp_command(
         container or "mp4",
         "--no-overwrites",
         "--no-post-overwrites",
+        # The engine otherwise skips a segment it cannot get and reports success.
+        # Its normal retries still come first.
+        "--abort-on-unavailable-fragments",
         "--progress",
         "--print", f"before_dl:{SIZE_MARKER}%(filesize,filesize_approx)j",
         "--progress-template",
@@ -285,6 +361,8 @@ def ytdlp_command(
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f",
         (
+            audio_format_selector(AUDIO_CHOICES[audio][0], direct_only=bool(source_address))
+            if audio else
             container_format_selector(container, height, direct_only=bool(source_address))
             if container else
             quality_format_selector(height, direct_only=bool(source_address)) if height else
@@ -296,6 +374,8 @@ def ytdlp_command(
     if container:
         # A single stream that is not already this container is copied into it.
         cmd += ["--remux-video", container]
+    if audio:
+        cmd += _audio_extraction_options(audio)
     # A browser's full cookie jar for a YouTube page is large enough that
     # YouTube answers yt-dlp's webpage/API requests with HTTP 413. Public
     # videos need no cookies, including the Commons and Archive.org pages.
@@ -498,13 +578,22 @@ HEAD_BYTES = 4096
 
 
 def container_head_matches(head: bytes, container: str) -> bool:
-    """Whether a file's first bytes show a complete header of `container`."""
-    if container == "mp4":
+    """Whether a file's first bytes show a complete header of `container`.
+
+    `container` can also be an audio format. FFmpeg writes the "M4A " brand only for
+    a file without video, and an Opus file names its codec in its first page.
+    """
+    if container in ("mp4", "m4a"):
         size = int.from_bytes(head[:4], "big")
         return (
             head[4:8] == b"ftyp" and 16 <= size <= len(head) and size % 4 == 0
-            and head[8:12] in _MP4_BRANDS
+            and (head[8:12] in _MP4_BRANDS if container == "mp4" else head[8:12] == b"M4A ")
         )
+    if container == "mp3":
+        # An ID3 tag, or a bare MPEG Layer III frame. AAC frames have other layer bits.
+        return len(head) > 10 and (head[:3] == b"ID3" or (head[0] == 0xFF and head[1] & 0xE6 == 0xE2))
+    if container == "opus":
+        return head[:4] == b"OggS" and len(head) > 27 and head[27 + head[26]:][:8] == b"OpusHead"
     expected = {"mkv": "matroska", "webm": "webm"}.get(container)
     return expected is not None and _ebml_doctype(head) == expected
 
@@ -559,8 +648,9 @@ def parse_ytdlp_progress(line: str) -> dict[str, int | str]:
     try:
         if line.startswith(SIZE_MARKER):
             return {"combined": _byte_count(line[len(SIZE_MARKER):])}
-        if line == POSTPROCESS_MARKER + "Merger started":
-            return {"status": "merging"}
+        if line.startswith(POSTPROCESS_MARKER):
+            status = _POSTPROCESS_STATUS.get(line[len(POSTPROCESS_MARKER):])
+            return {"status": status} if status else {}
         if not line.startswith(PROGRESS_MARKER):
             return {}
         status, done, total, estimate, speed, raw_name = line[len(PROGRESS_MARKER):].split("\t")
