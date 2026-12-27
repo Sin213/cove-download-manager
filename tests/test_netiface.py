@@ -1,4 +1,6 @@
 """Interface enumeration and the no-silent-fallback validation rule."""
+import errno
+import socket
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +12,7 @@ from cove.netiface import (
     bound_urlopen,
     interface_address,
     interface_exists,
+    ipv6_is_dead_end,
     list_interfaces,
 )
 
@@ -57,6 +60,38 @@ def test_missing_interface_does_not_validate():
     with patch("cove.netiface.list_interfaces", return_value=["eno1"]):
         assert interface_exists("wg0-mullvad") is False
         assert interface_exists("eno1") is True
+
+
+@pytest.mark.parametrize("routed,expected", [
+    ({socket.AF_INET}, True),
+    ({socket.AF_INET, socket.AF_INET6}, False),
+    ({socket.AF_INET6}, False),
+    (set(), False),
+], ids=["ipv4-only", "dual-stack", "ipv6-only", "offline"])
+def test_ipv6_is_a_dead_end_only_when_ipv4_alone_has_a_route(routed, expected):
+    """IPv6 may be written off only when IPv4 can carry the traffic: an
+    IPv6-only machine, or one that is offline right now, must keep it."""
+    kinds = []
+
+    class FakeSocket:
+        def __init__(self, family, kind):
+            self._family = family
+            kinds.append(kind)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def connect(self, address):
+            if self._family not in routed:
+                raise OSError(errno.ENETUNREACH, "synthetic")
+
+    with patch("cove.netiface.socket.socket", FakeSocket):
+        assert ipv6_is_dead_end() is expected
+    # A UDP connect is a local route lookup; TCP would contact the target.
+    assert set(kinds) == {socket.SOCK_DGRAM}
 
 
 def test_real_enumeration_returns_strings():

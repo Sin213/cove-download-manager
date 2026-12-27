@@ -40,7 +40,7 @@ from .config import (
     Settings,
     prepare_private_directory,
 )
-from .netiface import interface_exists
+from .netiface import interface_exists, ipv6_is_dead_end
 
 
 class Aria2Error(RuntimeError):
@@ -638,6 +638,11 @@ class Aria2Daemon:
                     "Settings → BitTorrent."
                 )
             args.append(f"--interface={iface}")
+        # aria2 tries a host's IPv6 address first and, on "network
+        # unreachable", retries that same address until it gives up instead
+        # of moving on to IPv4. It only accepts this option at launch.
+        if ipv6_is_dead_end():
+            args.append("--disable-ipv6=true")
         if self.settings.speed_limiter_enabled and self.settings.overall_speed_limit_kbps > 0:
             args.append(
                 f"--max-overall-download-limit={self.settings.overall_speed_limit_kbps}K"

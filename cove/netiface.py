@@ -9,6 +9,8 @@ dependency: PySide6 is already required, and it is cross-platform.
 """
 from __future__ import annotations
 
+import socket
+
 # "" is the stored value for "Any interface" — aria2 is then launched with
 # no --interface flag at all, which is its default behaviour.
 ANY_INTERFACE = ""
@@ -46,6 +48,29 @@ def interface_exists(name: str) -> bool:
     if not name:
         return True
     return name in list_interfaces()
+
+
+def _has_route(family: int, address: str) -> bool:
+    """Whether the OS has a route to `address`. Nothing is sent: connecting a
+    UDP socket only makes the OS look the route up."""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.connect((address, 443))
+        return True
+    except OSError:
+        return False
+
+
+def ipv6_is_dead_end() -> bool:
+    """Whether this machine can reach the internet over IPv4 but not IPv6.
+
+    A VPN or router can hand out an IPv6 address without a route behind it.
+    IPv4 must have a route too, so an IPv6-only machine, or one that is
+    offline at the moment, is never told to give up IPv6.
+    """
+    # Any public address works as a lookup target; these are Cloudflare DNS.
+    return (_has_route(socket.AF_INET, "1.1.1.1")
+            and not _has_route(socket.AF_INET6, "2606:4700:4700::1111"))
 
 
 def interface_address(name: str) -> str | None:

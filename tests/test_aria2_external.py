@@ -1303,3 +1303,16 @@ def test_daemon_stops_when_cove_dies(startup_wire):
         daemon.start()
 
     assert f"--stop-with-process={os.getpid()}" in popen.call_args[0][0]
+
+
+@pytest.mark.parametrize("dead_end", [True, False], ids=["no-ipv6-route", "ipv6-usable"])
+def test_daemon_disables_ipv6_only_when_it_is_a_dead_end(startup_wire, dead_end):
+    """aria2 tries IPv6 first and, on "network unreachable", retries that same
+    address until it gives up instead of trying IPv4."""
+    daemon = Aria2Daemon(Settings())
+    with patch("cove.aria2._resolve_aria2c", return_value="aria2c"), \
+         patch("cove.aria2.ipv6_is_dead_end", return_value=dead_end), \
+         patch("cove.aria2._OwnedPopen", return_value=_live_proc()) as popen:
+        daemon.start()
+
+    assert ("--disable-ipv6=true" in popen.call_args[0][0]) is dead_end
