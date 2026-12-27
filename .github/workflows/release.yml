@@ -62,6 +62,16 @@ jobs:
       - name: List artifacts
         run: ls -la release/
 
+      - name: Verify published FFmpeg source release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          manifest=packaging/ffmpeg/manifest.json
+          source_tag="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["source"]["release_tag"])' "$manifest")"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$source_tag" |
+            python3 packaging/ffmpeg/check_source_release.py "$manifest" -
+
       - uses: actions/upload-artifact@v4
         with:
           name: appimage
@@ -335,6 +345,16 @@ jobs:
           done
           cat *.sha256
 
+      - name: Verify published FFmpeg source release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          manifest=packaging/ffmpeg/manifest.json
+          source_tag="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["source"]["release_tag"])' "$manifest")"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$source_tag" |
+            python3 packaging/ffmpeg/check_source_release.py "$manifest" -
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -381,10 +401,26 @@ jobs:
           | Patched aria2 source | `aria2-1.37.0-cove.1-source.tar.gz` |
 
           Each artifact has a matching `.sha256` file for verification.
+
+          ## FFmpeg source
+
+          The AppImage includes FFmpeg and FFprobe under GPLv3. [Download the Corresponding Source](https://github.com/Sin213/cove-download-manager/releases/tag/ffmpeg-source-N-129398-gbfce5ca571).
+
+          - `ffmpeg-N-129398-gbfce5ca571-source.tar.xz`
+          - `ffmpeg-builds-autobuild-2026-11-29-21-54-source.tar.xz`
+          - `ffmpeg-N-129398-gbfce5ca571-dependencies-source.tar.xz`
+          - `sha256sum -c SHA256SUMS` verifies the archives and `SOURCE-MANIFEST.txt`.
           NOTESEOF
           sed -i "s/VERSION/${VERSION}/g" "$NOTES_FILE"
 
-          if gh release view "v$VERSION" &>/dev/null; then
+          EXISTING_NOTES_FILE="$(mktemp)"
+          if gh release view "v$VERSION" --json body --jq .body > "$EXISTING_NOTES_FILE" 2>/dev/null; then
+            SOURCE_NOTE="$(grep -F '/releases/tag/ffmpeg-source-' "$NOTES_FILE")"
+            if ! grep -Fxq "$SOURCE_NOTE" "$EXISTING_NOTES_FILE"; then
+              printf '\n' >> "$EXISTING_NOTES_FILE"
+              sed -n '/^## FFmpeg source$/,$p' "$NOTES_FILE" >> "$EXISTING_NOTES_FILE"
+              gh release edit "v$VERSION" --notes-file "$EXISTING_NOTES_FILE"
+            fi
             gh release upload "v$VERSION" release/* --clobber
           else
             gh release create "v$VERSION" \

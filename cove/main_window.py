@@ -68,6 +68,7 @@ from .clipboard import extract_urls
 from .config import Settings
 from .dialogs import (
     AddDownloadDialog,
+    AddVideoDialog,
     CachedTorrentCheckDialog,
     ClipboardBatchDialog,
     DownloadFileInfoDialog,
@@ -85,7 +86,12 @@ from .queue import (
     MAGNET_P2P_CONSENT_DECLINED,
     P2P_ALLOW,
     P2P_NEEDS_CONSENT,
+    PHASE_CONVERTING,
+    PHASE_MERGING,
     PHASE_METADATA,
+    PHASE_PAUSING,
+    PHASE_PREPARING,
+    SOURCE_VIDEO,
     TORRENT_PREFLIGHT_FAILED,
     DownloadTask,
     PreparedDownload,
@@ -251,6 +257,8 @@ def _human_eta(seconds: int) -> str:
 
 
 def _speed_eta(task: DownloadTask, completed: int) -> str:
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PAUSING:
+        return "0 B/s"
     if task.status != "active" or task.download_speed <= 0:
         return "—"
     speed = _human_speed(task.download_speed)
@@ -1315,6 +1323,10 @@ class MainWindow(QMainWindow):
         self.add_btn.clicked.connect(self._add_download)
         row.addWidget(self.add_btn)
 
+        self.video_btn = QPushButton("Download video")
+        self.video_btn.clicked.connect(self._download_video)
+        row.addWidget(self.video_btn)
+
         self.clip_btn = QPushButton("Add from clipboard")
         self.clip_btn.clicked.connect(self._add_from_clipboard)
         row.addWidget(self.clip_btn)
@@ -1361,7 +1373,8 @@ class MainWindow(QMainWindow):
 
     # ---- duplicate-aware adding -----------------------------------------
     #
-    # Every user-initiated add funnels through `add_urls_checked` (or, for
+    # Video checks its single candidate directly. Other manual adds go
+    # through `add_urls_checked` (or, for
     # a `.torrent`, through the queue's `duplicate_check` callback, since
     # the info hash only exists after the file has been parsed). Automated
     # paths - the local API, native messaging, queue restore, retry/resume,
@@ -2317,6 +2330,25 @@ class MainWindow(QMainWindow):
 
     # ---- actions --------------------------------------------------------
 
+    def _download_video(self) -> None:
+        dlg = AddVideoDialog(self, lookup_plan=self.queue.video_lookup_plan)
+        if dlg.exec() != AddVideoDialog.Accepted:
+            return
+        url = dlg.get_url()
+        cand = dedup.Candidate(url, source_type=SOURCE_VIDEO)
+        match = self.queue.find_duplicate(url, source_type=SOURCE_VIDEO)
+        if match and not self._confirm_duplicate(match, dedup.safe_label(cand)):
+            return
+        # Auto is the absence of a choice, so it adds the same request as before.
+        height, container = dlg.get_video_height(), dlg.get_video_container()
+        audio = dlg.get_audio_choice()
+        options = {
+            **({"video_height": height} if height else {}),
+            **({"video_container": container} if container else {}),
+            **({"audio_choice": audio} if audio else {}),
+        }
+        self.queue.add_url(url, intake="manual", source_type=SOURCE_VIDEO, **options)
+
     def _add_download(self) -> None:
         dlg = AddDownloadDialog(self.settings, self)
         if dlg.exec() != AddDownloadDialog.Accepted:
@@ -2720,6 +2752,9 @@ class MainWindow(QMainWindow):
             return
         name = task.filename or task.url
         if task.status == "error" and self.settings.notify_on_error:
+            if task.source_type == SOURCE_VIDEO:
+                # A page can supply a title containing its own signed address.
+                name = "Video"
             self._tray.showMessage(
                 "Download failed",
                 f"{name}\n{task.error or 'Unknown error'}",
@@ -2791,7 +2826,7 @@ class MainWindow(QMainWindow):
             item.setToolTip(COL_STATUS, "")
         completed = task.interpolated_completed_bytes()
         if task.total_bytes > 0:
-            pct = int(completed * 100 / task.total_bytes)
+            pct = completed * 100 // task.total_bytes
             bar.setValue(pct)
             seg_hint = f" [{task.segments}x]" if task.segments > 1 and task.backend != "ffmpeg" else ""
             bar.setFormat(f"{pct}%{seg_hint}")
@@ -2807,6 +2842,8 @@ class MainWindow(QMainWindow):
                 item.setText(COL_SIZE, f"{e // 60}:{e % 60:02d} / {d // 60}:{d % 60:02d}")
             else:
                 item.setText(COL_SIZE, "--")
+        elif task.backend == "yt-dlp" and task.status == "completed" and task.total_bytes == 0:
+            item.setText(COL_SIZE, "—")
         else:
             size_text = (
                 f"{_human_bytes(completed)} / {_human_bytes(task.total_bytes)}"
@@ -2989,4 +3026,13 @@ def task_status_label(task) -> str:
     """
     if task.status == "active" and getattr(task, "phase", "") == PHASE_METADATA:
         return "Fetching metadata"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_MERGING:
+        return "Merging"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_CONVERTING:
+        # M4A and Opus normally take the site's own audio out unchanged.
+        return "Converting" if task.audio_choice.startswith("mp3") else "Extracting"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PAUSING:
+        return "Pausing"
+    if task.status == "active" and getattr(task, "phase", "") == PHASE_PREPARING:
+        return "Preparing"
     return _status_label(task.status)

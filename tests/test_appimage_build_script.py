@@ -14,11 +14,14 @@ workaround cannot pass.
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import os
 import platform
 import shutil
 import stat
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -28,6 +31,12 @@ BUILD_SH = REPO_ROOT / "build.sh"
 RECIPE_TEMPLATE = REPO_ROOT / "build" / "recipe"
 APP_ICON = REPO_ROOT / "cove_dm_icon.png"
 SUITE_ICON = REPO_ROOT / "cove_icon.png"
+FFMPEG_PACKAGING = REPO_ROOT / "packaging" / "ffmpeg"
+FFMPEG_FILES = {
+    "bin/ffmpeg": b"fake ffmpeg",
+    "bin/ffprobe": b"fake ffprobe",
+    "LICENSE.txt": b"fake license",
+}
 
 FIXTURE_VERSION = "9.9.9"
 ARCH = platform.machine()
@@ -52,6 +61,7 @@ set -e
 OUT="${!#}"
 mkdir -p "$COVE_TEST_RECORD"
 printf '%s\\n' "$@" > "$COVE_TEST_RECORD/appimagetool-argv.txt"
+cp -a "$2" "$COVE_TEST_RECORD/appdir"
 printf 'fake-appimage-payload\\n' > "$OUT"
 chmod +x "$OUT"
 """
@@ -66,6 +76,18 @@ def _write_exe(path: Path, body: str) -> None:
     path.write_text(body)
     path.chmod(0o755)
 
+
+def _write_ffmpeg_archive(path, root, files, *, link=None):
+    with tarfile.open(path, "w:xz") as archive:
+        for name, body in files.items():
+            entry = tarfile.TarInfo(f"{root}/{name}")
+            entry.size = len(body)
+            archive.addfile(entry, io.BytesIO(body))
+        if link:
+            entry = tarfile.TarInfo(f"{root}/{link}")
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = "/path/outside/archive"
+            archive.addfile(entry)
 
 def _unlock(recipe_dir: Path) -> None:
     recipe_dir.chmod(0o755)
@@ -85,23 +107,43 @@ class BuildFixture:
         self.root = root
         self.checkout = root / "checkout"
         self.home = root / "home"
+        self.tmpdir = root / "staging" / "tmp"
+        self.tmpdir.mkdir(parents=True)
         self.record_seq = 0
 
     @property
     def recipe(self) -> Path:
         return self.checkout / "build" / "recipe"
 
-    def build(self) -> subprocess.CompletedProcess:
+    @property
+    def ffmpeg_manifest(self) -> Path:
+        return self.checkout / "packaging" / "ffmpeg" / "manifest.json"
+
+    def write_ffmpeg_fixture(self, files, *, link=None):
+        manifest = json.loads(self.ffmpeg_manifest.read_text())
+        _write_ffmpeg_archive(self.archive, manifest["archive_root"], files, link=link)
+        manifest.update(
+            sha256=_sha256(self.archive),
+            size=self.archive.stat().st_size,
+            architecture=ARCH,
+            url=self.archive.as_uri(),
+        )
+        self.ffmpeg_manifest.write_text(json.dumps(manifest))
+
+    def build(self, *, use_cache=True) -> subprocess.CompletedProcess:
         self.record_seq += 1
         record = self.root / f"record-{self.record_seq}"
         record.mkdir()
         env = dict(os.environ)
         env.update(
             HOME=str(self.home),
-            PYAPPIMG=str(self.root / "bin" / "python-appimage"),
             COVE_TEST_RECORD=str(record),
+            TMPDIR=str(self.tmpdir),
         )
-        env.pop("TMPDIR", None)
+        env.pop("PYAPPIMG", None)
+        env.pop("COVE_FFMPEG_ARCHIVE", None)
+        if use_cache:
+            env["COVE_FFMPEG_ARCHIVE"] = str(self.archive)
         self.record = record
         return subprocess.run(
             ["bash", str(self.checkout / "build.sh")],
@@ -129,6 +171,14 @@ def build_fixture(tmp_path):
 
     shutil.copy2(BUILD_SH, checkout / "build.sh")
     shutil.copytree(RECIPE_TEMPLATE, fx.recipe)
+    shutil.copytree(FFMPEG_PACKAGING, fx.ffmpeg_manifest.parent)
+    fx.archive = tmp_path / "ffmpeg.tar.xz"
+    fx.write_ffmpeg_fixture({
+        **FFMPEG_FILES,
+        "bin/ffplay": b"unused tool",
+        "../../unexpected": b"traversal entry",
+        "../../../outside-tmpdir": b"traversal entry beyond TMPDIR",
+    })
     shutil.copy2(APP_ICON, checkout / "cove_dm_icon.png")
     shutil.copy2(SUITE_ICON, checkout / "cove_icon.png")
     (checkout / "cove" / "__init__.py").write_text(
@@ -144,7 +194,7 @@ def build_fixture(tmp_path):
         / "AppRun"
     )
     _write_exe(appimagetool, FAKE_APPIMAGETOOL)
-    _write_exe(tmp_path / "bin" / "python-appimage", FAKE_PYAPPIMAGE)
+    _write_exe(fx.home / ".local" / "bin" / "python-appimage", FAKE_PYAPPIMAGE)
 
     _lock(fx.recipe)
     try:
@@ -272,3 +322,84 @@ def test_build_creates_no_new_files_in_the_recipe_template(completed_build):
     assert names == ["cove.desktop", "cove.png", "entrypoint.sh", "requirements.txt"]
     mode = stat.S_IMODE(completed_build.recipe.stat().st_mode)
     assert mode == 0o555
+
+
+def test_ffmpeg_manifest_pins_vendor_artifact():
+    manifest = json.loads((FFMPEG_PACKAGING / "manifest.json").read_text())
+    assert manifest["architecture"] == "x86_64"
+    assert manifest["archive_root"] == "ffmpeg-N-129398-gbfce5ca571-linux64-gpl"
+    assert manifest["url"] == (
+        "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/"
+        f"autobuild-2026-11-29-21-54/{manifest['archive_root']}.tar.xz"
+    )
+    assert manifest["size"] == 64_816_808
+    assert manifest["sha256"] == "8240b858d18ef9a725072d457fe9042e1aa7a9d87256759fb5f845c14b9d5acb"
+
+
+def test_build_installs_verified_ffmpeg_and_license(completed_build):
+    appdir = completed_build.record / "appdir"
+    bin_dir = appdir / "usr" / "bin"
+    assert {path.name for path in bin_dir.iterdir()} == {"ffmpeg", "ffprobe"}
+    assert not list(appdir.rglob("ffplay"))
+    for name in ("ffmpeg", "ffprobe"):
+        path = bin_dir / name
+        assert path.read_bytes() == FFMPEG_FILES[f"bin/{name}"]
+        assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    docs = appdir / "usr" / "share" / "doc" / "cove-download-manager" / "ffmpeg"
+    assert (docs / "GPLv3.txt").read_bytes() == FFMPEG_FILES["LICENSE.txt"]
+    assert (docs / "THIRD-PARTY-FFmpeg.txt").read_bytes() == (
+        FFMPEG_PACKAGING / "THIRD-PARTY-FFmpeg.txt"
+    ).read_bytes()
+    assert not list(completed_build.tmpdir.iterdir())
+    assert set(completed_build.tmpdir.parent.iterdir()) == {completed_build.tmpdir}
+
+
+def test_ffmpeg_fetch_without_cache_keeps_source_files_identical(build_fixture):
+    checkout = build_fixture.checkout
+    sources = {path: _sha256(path) for path in checkout.rglob("*") if path.is_file()}
+
+    result = build_fixture.build(use_cache=False)
+
+    assert result.returncode == 0, result.stderr
+    assert (build_fixture.record / "appdir/usr/bin/ffmpeg").read_bytes() == FFMPEG_FILES["bin/ffmpeg"]
+    assert {path: _sha256(path) for path in sources} == sources
+    output = f"Cove-Download-Manager-{FIXTURE_VERSION}-{ARCH}.AppImage"
+    assert {path.relative_to(checkout) for path in checkout.rglob("*")
+            if path.is_file() and path not in sources} == {
+        Path("cove/cove_dm_icon.png"),
+        Path("cove/cove_icon.png"),
+        Path("release") / output,
+        Path("release") / f"{output}.sha256",
+    }
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ("mismatch", "SHA-256 mismatch"),
+    ("oversized archive", "archive size exceeds"),
+    ("short archive", "archive size mismatch"),
+    ("missing archive", "No such file or directory"),
+    ("missing ffprobe", "missing archive members"),
+    ("symlink ffprobe", "invalid archive member"),
+])
+def test_build_fails_closed_on_ffmpeg_archive_error(build_fixture, failure, message):
+    archive = build_fixture.archive
+    if failure == "mismatch":
+        archive.write_bytes(b"!" + archive.read_bytes()[1:])
+    elif failure == "oversized archive":
+        archive.write_bytes(archive.read_bytes() + b"extra")
+    elif failure == "short archive":
+        archive.write_bytes(archive.read_bytes()[:-1])
+    elif failure == "missing archive":
+        archive.unlink()
+    else:
+        files = {name: data for name, data in FFMPEG_FILES.items() if name != "bin/ffprobe"}
+        build_fixture.write_ffmpeg_fixture(files, link="bin/ffprobe" if failure == "symlink ffprobe" else None)
+
+    result = build_fixture.build()
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not (build_fixture.record / "appimagetool-argv.txt").exists()
+    assert not (build_fixture.checkout / "Cove.AppDir").exists()
+    assert not list((build_fixture.checkout / "release").glob("*.AppImage"))
+    assert not list(build_fixture.tmpdir.iterdir())

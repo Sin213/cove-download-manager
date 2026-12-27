@@ -3,7 +3,7 @@
 
 set -e
 
-# Make bundled binaries (aria2c, etc.) and libraries discoverable.
+# Give bundled executables, including ffmpeg and ffprobe, PATH precedence.
 export PATH="${APPDIR}/usr/bin:${PATH}"
 export LD_LIBRARY_PATH="${APPDIR}/usr/lib:${LD_LIBRARY_PATH:-}"
 

@@ -175,6 +175,24 @@ _MIGRATIONS = [
         "ALTER TABLE downloads ADD COLUMN work_dir TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE downloads ADD COLUMN output_path TEXT NOT NULL DEFAULT ''",
     ],
+    # v8 -> v9: the video resolution a user chose, as a pixel height. Additive;
+    # 0 means Auto, which every existing row keeps, so legacy downloads behave
+    # exactly as before.
+    [
+        "ALTER TABLE downloads ADD COLUMN video_height INTEGER NOT NULL DEFAULT 0",
+    ],
+    # v9 -> v10: the output container a user chose for a video ("mp4", "mkv" or
+    # "webm"). Additive; '' means Auto, which every existing row keeps, so legacy
+    # downloads behave exactly as before.
+    [
+        "ALTER TABLE downloads ADD COLUMN video_container TEXT NOT NULL DEFAULT ''",
+    ],
+    # v10 -> v11: the audio-only output a user chose ("mp3-320", "m4a", ...).
+    # Additive; '' means not audio-only, which every existing row keeps. The v3
+    # convert_mp3 flag belongs to a removed feature and is not consulted.
+    [
+        "ALTER TABLE downloads ADD COLUMN audio_choice TEXT NOT NULL DEFAULT ''",
+    ],
 ]
 
 

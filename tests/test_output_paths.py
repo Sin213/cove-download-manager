@@ -139,6 +139,24 @@ def test_f3_f4_failed_copy_cleans_only_exact_created_identity(tmp_path, monkeypa
         assert not candidate.exists()
 
 
+def test_published_size_is_optional_and_preserves_return_shapes(tmp_path):
+    from cove.output_paths import publish_output
+
+    for options in ({}, {"return_identity": True}, {"return_identity": True, "size_out": []}):
+        work = create_work_directory(tmp_path)
+        source = work.path / "report.pdf"
+        source.write_bytes(b"download")
+        result = publish_output(work, source, "report.pdf", **options)
+        if options:
+            published, identity = result
+            assert len(identity) == 2
+        else:
+            published = result
+        assert published.read_bytes() == b"download"
+        if "size_out" in options:
+            assert options["size_out"] == [8]
+
+
 def test_windows_publication_returns_identity_from_the_native_operation(tmp_path, monkeypatch):
     from tests.test_queue import _windows_test_work
     import cove.output_paths as paths

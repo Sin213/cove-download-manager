@@ -59,6 +59,11 @@ def test_appimage_entrypoint_forwards_every_argument():
 # --------------------------------------------------------------- Debian .deb
 
 
+def test_deb_depends_on_ffmpeg_for_video_downloads():
+    depends = [line for line in _lines(BUILD_DEB) if line.startswith("Depends:")]
+    assert depends == ["Depends: aria2, yt-dlp, ffmpeg"]
+
+
 def _deb_desktop_template():
     text = BUILD_DEB.read_text(encoding="utf-8")
     body = text.split("$APP_NAME.desktop\" <<EOF", 1)[1]

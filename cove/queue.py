@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,7 +24,7 @@ from urllib.parse import urlsplit
 
 from PySide6.QtCore import QCoreApplication, QObject, QProcess, QProcessEnvironment, QRunnable, QThreadPool, QTimer, Signal, Slot
 
-from . import db, debrid, dedup, diagnostics, gofile, netiface, torrent
+from . import db, debrid, dedup, diagnostics, extractor_group, gofile, netiface, torrent
 from .aria2 import Aria2Error, Aria2RPC, Aria2RpcError, bittorrent_enabled, generate_gid
 from .config import MAX_CONNECTIONS_PER_SERVER, Settings
 from .debrid import DebridError
@@ -45,6 +46,45 @@ from .output_paths import (
 from .torrent import TorrentError
 
 URL_RE = re.compile(r"https?://\S+|ftp://\S+|magnet:\?\S+", re.IGNORECASE)
+# How long a stopped extractor run may take to leave nothing alive, and how
+# long quit waits for the same. Past either, termination is unconfirmed.
+# The shutdown allowance covers the stops and then the cleanup attempts that follow them: nothing
+# new is begun once it is spent, but a filesystem call already underway cannot be interrupted.
+_EXTRACTOR_STOP_SECONDS = 5
+_EXTRACTOR_SHUTDOWN_SECONDS = 3
+# Windows ends a killed process asynchronously, so even a forced kill can stay pending behind I/O.
+# This much longer, a tree stop is given up on: unconfirmed, its directory out of reuse.
+_EXTRACTOR_STOP_GRACE_MS = 2000
+# Windows keeps a killed process's files busy (a sharing violation) for a moment while the
+# process is torn down, so cleaning right after a confirmed stop is retried for about 2.5 s.
+_BUSY_WINERRORS = (32, 33)
+_CLEANUP_BUSY_RETRY_MS = (50, 100, 200, 400, 800, 1000)
+
+
+def _stop_cleanup_options(extractor_tree: bool) -> dict:
+    """Keyword options for cleaning right after a stop: Windows waits out files a killed process still holds."""
+    return {"busy_retries": _CLEANUP_BUSY_RETRY_MS} if extractor_tree and sys.platform == "win32" else {}
+
+
+def _windows_taskkill_argv(pid: int) -> list[str] | None:
+    """Command that ends a launcher and every process below it, or None if it cannot be built.
+
+    taskkill finds the tree through the parent, so the launcher has to be alive when it runs.
+    """
+    root = os.environ.get("SystemRoot")
+    if not pid or not root:
+        return None
+    return [os.path.join(root, "System32", "taskkill.exe"), "/F", "/T", "/PID", str(pid)]
+
+
+_EXTRACTOR_UNSETTLED_MESSAGE = (
+    "The download ended while parts of it were still running, so Cove kept its files "
+    "and published nothing. Add it again to retry."
+)
+_EXTRACTOR_ISOLATION_MESSAGE = (
+    "Cove cannot start video downloads in a process group of its own on this system, "
+    "so it cannot stop them safely. Install util-linux (setsid) or update PySide6."
+)
 _MEDIA_URL_UNSUPPORTED_MESSAGE = (
     "Only standard YouTube video page addresses can be downloaded through a specific network interface. "
     'Select "Any interface" under Settings → BitTorrent, or use another source.'
@@ -119,6 +159,86 @@ def _engine_work_files(work: WorkDirectory) -> list[str]:
     return names
 
 
+_VIDEO_SUFFIXES = frozenset(
+    ".mp4 .m4v .mov .webm .mkv .avi .flv .ts .mpeg .mpg .wmv .ogv .3gp .3g2 .asf "
+    ".f4v .mts .m2ts .mxf .rm .vob .divx .mp3 .m4a .aac .ogg .opus .wav .flac "
+    ".weba .wma .aiff .ac3 .amr .mka".split()
+)
+
+
+class _UnplayableVideoError(OutputPathError):
+    pass
+
+
+class _WrongContainerError(OutputPathError):
+    """The finished file is not the container the user explicitly asked for."""
+
+
+def _video_conversion_message(container: str) -> str:
+    from .extractor import CONTAINER_LABELS
+
+    return (
+        f"Cove could not save this video as {CONTAINER_LABELS[container]} without converting "
+        "it, so nothing was kept. Add it again with another format, or use Auto."
+    )
+
+
+def _video_unavailable_message(height: int, container: str) -> str:
+    """What to tell the user when the engine has no stream for an explicit choice."""
+    from .extractor import CONTAINER_LABELS
+
+    label = CONTAINER_LABELS.get(container, "")
+    if height and label:
+        return (
+            f"This video has no {height}p version that can be saved as {label} without "
+            "converting it. Add it again with another resolution or format, or use Auto."
+        )
+    if label:
+        return (
+            f"This video cannot be saved as {label} without converting it. "
+            "Add it again with another format, or use Auto."
+        )
+    return (
+        f"The selected {height}p resolution is not available for this "
+        "video right now. Add it again to choose another resolution, or use Auto."
+    )
+
+
+_NO_AUDIO = "Cove found no audio it can download at this address."
+
+
+def _audio_conversion_message(fmt: str) -> str:
+    from .extractor import AUDIO_LABELS
+
+    return (
+        f"Cove could not save this audio as {AUDIO_LABELS[fmt]}, so nothing was kept. "
+        "Add it again with another audio format."
+    )
+
+
+def _audio_failure_message(fmt: str, output: str, exit_code: int) -> str:
+    """Explain a failed audio-only run; engine text is matched but never repeated."""
+    if "Requested format is not available" in output or "unable to obtain file audio codec" in output:
+        return _NO_AUDIO
+    if "Postprocessing" in output:
+        return _audio_conversion_message(fmt)
+    return (
+        f"The audio could not be downloaded (yt-dlp exit code {exit_code}). "
+        "The site may require sign-in or block downloads."
+    )
+
+
+def _video_error_facts(exc: BaseException) -> dict:
+    """Keep numeric OS codes across wrappers without formatting any exception."""
+    facts = {"error_type": type(exc).__name__}
+    for error in diagnostics._exception_chain(exc, limit=5):
+        for key in ("errno", "winerror", "winerror_code"):
+            value = getattr(error, key, None)
+            if type(value) is int:
+                facts.setdefault("winerror" if key == "winerror_code" else key, value)
+    return facts
+
+
 def _is_finished_media_file(path: str) -> bool:
     # The fixed yt-dlp template leaves scratch files such as movie.temp.mp4
     # and movie.f137.mp4 with a different stem from the finished download.
@@ -156,13 +276,93 @@ def _engine_output_candidates(work: WorkDirectory) -> list[str]:
 
 # Approved `source_type` values (see the v6 migration in cove/db.py).
 SOURCE_PLAIN = ""
+SOURCE_VIDEO = "video"
 SOURCE_TORRENT = "torrent"
 SOURCE_TORRENT_FILE = "torrent_file"
 SOURCE_DEBRID_FILE = "debrid_file"
 SOURCE_GOFILE_FILE = "gofile_file"
 SOURCE_GOFILE_BROWSER = "gofile_browser"
-SOURCE_TYPES = (SOURCE_PLAIN, SOURCE_TORRENT, SOURCE_TORRENT_FILE, SOURCE_DEBRID_FILE,
+SOURCE_TYPES = (SOURCE_PLAIN, SOURCE_VIDEO, SOURCE_TORRENT, SOURCE_TORRENT_FILE, SOURCE_DEBRID_FILE,
                 SOURCE_GOFILE_FILE, SOURCE_GOFILE_BROWSER)
+
+VIDEO_QUALITY_UNREADABLE = (
+    "The saved video resolution for this download could not be read, so it was not started. "
+    "Add the video again to choose a resolution."
+)
+VIDEO_FORMAT_UNREADABLE = (
+    "The saved video format for this download could not be read, so it was not started. "
+    "Add the video again to choose a format."
+)
+AUDIO_CHOICE_UNREADABLE = (
+    "The saved audio format for this download could not be read, so it was not started. "
+    "Add the video again to choose an audio format."
+)
+_AUDIO_FFMPEG_MISSING = "FFmpeg is required to save audio. Install FFmpeg, then retry this download."
+
+
+def _checked_video_height(value) -> int:
+    """A chosen pixel height, or 0 for Auto. Anything else is refused, never rounded."""
+    from .extractor import MAX_VIDEO_HEIGHT, MIN_VIDEO_HEIGHT
+
+    if type(value) is not int or not (value == 0 or MIN_VIDEO_HEIGHT <= value <= MAX_VIDEO_HEIGHT):
+        raise ValueError("Invalid video height")
+    return value
+
+
+def _checked_video_container(value) -> str:
+    """A chosen output container, or "" for Auto. Anything else is refused, never mapped."""
+    from .extractor import VIDEO_CONTAINERS
+
+    if type(value) is not str or not (value == "" or value in VIDEO_CONTAINERS):
+        raise ValueError("Invalid video format")
+    return value
+
+
+def _checked_audio_choice(value, height: int = 0, container: str = "") -> str:
+    """A chosen audio-only output, or "" for a video. Anything else is refused.
+
+    An audio download has no picture, so a video choice next to it is a mistake
+    rather than something to drop quietly.
+    """
+    from .extractor import AUDIO_CHOICES
+
+    if type(value) is not str or not (value == "" or value in AUDIO_CHOICES):
+        raise ValueError("Invalid audio choice")
+    if value and (height or container):
+        raise ValueError("An audio download cannot have a video choice")
+    return value
+
+
+def _chosen_extension(container: str, audio_choice: str) -> str:
+    """The file extension an explicit choice promises, or "" when Auto promises none."""
+    from .extractor import AUDIO_CHOICES
+
+    return AUDIO_CHOICES[audio_choice][0] if audio_choice else container
+
+
+# The stem of every file the extractor writes into its private work directory.
+_EXTRACTOR_STEM = "movie"
+
+
+def _final_output_present(work, container: str) -> bool:
+    """Whether the run's final-named output already exists in its work directory.
+
+    yt-dlp writes a remux straight to that name, so after an interrupted run it may
+    be half written, and on a relaunch yt-dlp takes its mere presence as a finished
+    download. If this cannot be established, assume it is present.
+    """
+    try:
+        os.lstat(work.path / f"{_EXTRACTOR_STEM}.{container}")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _video_placeholder(container: str = "", audio_choice: str = "") -> str:
+    """The provisional name shown before the title is known; the real file sets the suffix."""
+    return f"{'audio' if audio_choice else 'video'}.{_chosen_extension(container, audio_choice) or 'mp4'}"
 
 
 @dataclass(frozen=True)
@@ -202,10 +402,20 @@ class PreparedDownload:
     # None is the absence of a choice and means every file, which is what
     # every non-torrent request and every pre-selection torrent carries.
     selected_files: Optional[tuple[int, ...]] = None
+    # Resolution chosen in the video dialog; 0 is Auto. Separate from
+    # source_type because a pasted YouTube link is also a video task.
+    video_height: int = 0
+    # Output container chosen in the same dialog; "" is Auto.
+    video_container: str = ""
+    # Audio-only output chosen in the same dialog; "" downloads the video.
+    audio_choice: str = ""
 
     def __post_init__(self) -> None:
         if type(self.browser_cookies_seen) is not bool:
             raise TypeError("browser_cookies_seen must be a bool")
+        _checked_video_height(self.video_height)
+        _checked_video_container(self.video_container)
+        _checked_audio_choice(self.audio_choice, self.video_height, self.video_container)
 
 
 class _P2PConsentGrant:
@@ -565,10 +775,12 @@ MAGNET_METADATA_POLL_S = 0.5
 # trackers or the torrent's own name.
 MAGNET_WORKSPACE_PREFIX = "cove-magnet-metadata-"
 
-# Transient display phase for a magnet whose metadata aria2 is still
-# fetching. Deliberately not a database status: it lasts seconds and a
-# restart re-derives it.
+# Transient display phases, never database statuses.
 PHASE_METADATA = "metadata"
+PHASE_MERGING = "merging"
+PHASE_CONVERTING = "converting"
+PHASE_PAUSING = "pausing"
+PHASE_PREPARING = "preparing"
 
 # How often aria2 is asked for the state of every running transfer, in
 # seconds. Also the horizon DownloadTask extrapolates over: the two have to
@@ -753,7 +965,49 @@ def _task_from_persisted_row(row) -> "DownloadTask":
         debrid_route=_row_get(row, "debrid_route", "") or "",
         debrid_item_id=_row_get(row, "debrid_item_id", "") or "",
         debrid_file_id=_row_get(row, "debrid_file_id", "") or "",
+        video_height=_stored_video_height(row),
+        video_container=_stored_video_container(row),
+        audio_choice=_stored_audio_choice(row),
     )
+
+
+def _stored_video_height(row) -> int:
+    value = _row_get(row, "video_height", 0)
+    try:
+        return _checked_video_height(value)
+    except ValueError:
+        raise VideoQualityUnreadable from None
+
+
+def _stored_video_container(row) -> str:
+    value = _row_get(row, "video_container", "")
+    try:
+        return _checked_video_container(value)
+    except ValueError:
+        raise VideoFormatUnreadable from None
+
+
+def _stored_audio_choice(row) -> str:
+    try:
+        choice = _checked_audio_choice(
+            _row_get(row, "audio_choice", ""), _stored_video_height(row), _stored_video_container(row))
+    except ValueError:
+        raise AudioChoiceUnreadable from None
+    if choice and (_row_get(row, "source_type", ""), _row_get(row, "backend", "")) != (SOURCE_VIDEO, "yt-dlp"):
+        raise AudioChoiceUnreadable  # nothing else would honour it
+    return choice
+
+
+class AudioChoiceUnreadable(Exception):
+    """A saved audio choice that cannot be read; a video must not be downloaded instead."""
+
+
+class VideoQualityUnreadable(Exception):
+    """A saved resolution that cannot be read; Auto must not be guessed instead."""
+
+
+class VideoFormatUnreadable(Exception):
+    """A saved output format that cannot be read; Auto must not be guessed instead."""
 
 
 @dataclass
@@ -819,6 +1073,15 @@ class DownloadTask:
     #                   for an ordinary hoster row.
     debrid_item_id: str = ""
     debrid_file_id: str = ""
+    # Pixel height the user chose for a video download; 0 is Auto. Persisted
+    # by the v9 schema and never changed after the task is created.
+    video_height: int = 0
+    # Output container the user chose ("mp4", "mkv" or "webm"); "" is Auto.
+    # Persisted by the v10 schema and never changed after the task is created.
+    video_container: str = ""
+    # Audio-only output the user chose (a key of extractor.AUDIO_CHOICES); "" is a
+    # video. Persisted by the v11 schema and never changed after the task is created.
+    audio_choice: str = ""
     # Transient debrid state, deliberately absent from the 'downloads'
     # table and from _task_from_persisted_row. `resolved_url` is a
     # short-lived secret on the provider's delivery node: it is handed to
@@ -831,8 +1094,7 @@ class DownloadTask:
     # finished file must match. None means no size was learned; 0 is a size.
     # The account cookie is never held here: aria2 gets it from its own jar.
     expected_size: int | None = None
-    # "metadata" while aria2 is still fetching a magnet's torrent metadata.
-    # Transient by design: it is re-derived when the magnet is re-added.
+    # Transient engine activity shown while the task is active.
     phase: str = ""
     # Ephemeral display memory owned by interpolated_completed_bytes: the
     # highest count already shown, and the progress identity it belongs to.
@@ -1087,6 +1349,16 @@ class QueueManager(QObject):
         self._extractor_paused_work: set[int] = set()
         self._extractor_final_path: dict[int, str] = {}
         self._extractor_line_buffer: dict[int, str] = {}
+        # Linux: every extractor run still owned, until its group is settled.
+        self._extractor_groups: dict[QProcess, extractor_group.RunGroup] = {}
+        self._extractor_shutdown = False
+        # Windows: launchers whose process tree is being stopped, with the taskkill helper doing
+        # it and the private directory (if any) that goes once the tree is confirmed gone. A
+        # Cancel or Remove has already dropped such a launcher from _extractor_procs, so quit
+        # reads this to keep accounting for it until the stop settles.
+        self._extractor_stopping: dict[QProcess, dict] = {}
+        # Directories whose tree is confirmed gone but whose cleanup is waiting out busy files.
+        self._busy_cleanups: list[WorkDirectory] = []
         # Tasks with a tellStatus outstanding. See _poll_active.
         self._polling: set[int] = set()
         self._poll = QTimer(self)
@@ -1103,6 +1375,8 @@ class QueueManager(QObject):
         self._load_persisted()
         app = QCoreApplication.instance()
         if app is not None:
+            # First: no writer may outlive Cove, however long publication drains.
+            app.aboutToQuit.connect(self.stop_extractors_for_shutdown)
             app.aboutToQuit.connect(self._drain_publications)
 
     def _clear_legacy_cookies(self):
@@ -1162,9 +1436,21 @@ class QueueManager(QObject):
                 "SELECT * FROM downloads WHERE status IN ('queued','active','paused')"
             ).fetchall()
         unreadable: list[int] = []
+        unreadable_quality: list[int] = []
+        unreadable_format: list[int] = []
+        unreadable_audio: list[int] = []
         for row in rows:
             try:
                 t = _task_from_persisted_row(row)
+            except VideoQualityUnreadable:
+                unreadable_quality.append(row["id"])
+                continue
+            except VideoFormatUnreadable:
+                unreadable_format.append(row["id"])
+                continue
+            except AudioChoiceUnreadable:
+                unreadable_audio.append(row["id"])
+                continue
             except TorrentError:
                 # The row says some files were chosen but no longer says
                 # which. Restoring it would have to guess, and the only
@@ -1192,6 +1478,30 @@ class QueueManager(QObject):
             # The stored value may be arbitrary bytes from a damaged file;
             # only the row id, which Cove issued itself, is recorded.
             self._diag("queue", "selection_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_quality:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (VIDEO_QUALITY_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "video_quality_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_format:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (VIDEO_FORMAT_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "video_format_unreadable", "ERROR", task_id=tid)
+        for tid in unreadable_audio:
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE downloads SET status='error', error=?, "
+                    "finished_at=? WHERE id=?",
+                    (AUDIO_CHOICE_UNREADABLE, time.time(), tid),
+                )
+            self._diag("queue", "audio_choice_unreadable", "ERROR", task_id=tid)
 
     # aria2 download status -> Cove task status. "waiting" is omitted on
     # purpose: a waiting download has a gid but isn't polled by _poll_active,
@@ -1581,6 +1891,9 @@ class QueueManager(QObject):
         debrid_route: str = "",
         intake: str = "unknown",
         selected_files=None,
+        video_height: int = 0,
+        video_container: str = "",
+        audio_choice: str = "",
     ) -> Optional[int]:
         """Add one URL to the queue.
 
@@ -1613,6 +1926,9 @@ class QueueManager(QObject):
             debrid_route=debrid_route,
             intake=intake,
             selected_files=selected_files,
+            video_height=video_height,
+            video_container=video_container,
+            audio_choice=audio_choice,
         )
         if prepared is None:
             return None
@@ -1636,6 +1952,9 @@ class QueueManager(QObject):
         debrid_route: str = "",
         intake: str = "unknown",
         selected_files=None,
+        video_height: int = 0,
+        video_container: str = "",
+        audio_choice: str = "",
     ) -> Optional[PreparedDownload]:
         """Classify one URL and compute its task specification.
 
@@ -1675,9 +1994,41 @@ class QueueManager(QObject):
         except TorrentError as exc:
             self.error.emit(str(exc))
             return None
-        if not URL_RE.match(url):
+        dedicated_video = source_type == SOURCE_VIDEO
+        try:
+            video_height = _checked_video_height(video_height)
+        except ValueError:
+            self.error.emit("Choose a valid video resolution.")
             return None
-        if torrent.is_magnet(url):
+        if video_height and not dedicated_video:
+            # Only the video dialog offers a resolution. Dropping it would
+            # download something other than what was asked for.
+            self.error.emit("A video resolution can only be chosen for a video download.")
+            return None
+        try:
+            video_container = _checked_video_container(video_container)
+        except ValueError:
+            self.error.emit("Choose a valid video format.")
+            return None
+        if video_container and not dedicated_video:
+            self.error.emit("A video format can only be chosen for a video download.")
+            return None
+        try:
+            audio_choice = _checked_audio_choice(audio_choice, video_height, video_container)
+        except ValueError:
+            self.error.emit("Choose a valid audio format.")
+            return None
+        if audio_choice and not dedicated_video:
+            self.error.emit("Audio only can only be chosen for a video download.")
+            return None
+        if dedicated_video:
+            from .extractor import is_single_http_url
+            if not is_single_http_url(url):
+                self.error.emit("Enter one HTTP or HTTPS URL.")
+                return None
+        elif not URL_RE.match(url):
+            return None
+        elif torrent.is_magnet(url):
             # A magnet is torrent work whatever the settings say. aria2
             # accepts one through addUri and answers with the *metadata*
             # download, which reports itself complete at 100% under a
@@ -1714,8 +2065,10 @@ class QueueManager(QObject):
         from .config import categorize
         from .extractor import _is_media_page_url, is_youtube_url
         from .hls import is_hls_url
-        media_page = _is_media_page_url(url)
-        if gofile.is_delivery_url(url):
+        media_page = not dedicated_video and _is_media_page_url(url)
+        if dedicated_video:
+            backend = "yt-dlp"
+        elif gofile.is_delivery_url(url):
             backend = "aria2"
         elif media_page:
             backend = "yt-dlp"
@@ -1723,19 +2076,22 @@ class QueueManager(QObject):
             backend = "ffmpeg" if is_hls_url(url) else (
                 "yt-dlp" if is_youtube_url(url) else "aria2"
             )
+            # Use video naming and privacy while retaining the paste's URL-based destination.
+            if backend == "yt-dlp" and source_type == SOURCE_PLAIN and not filename:
+                source_type = SOURCE_VIDEO
         if backend in {"ffmpeg", "yt-dlp"}:
-            import shutil
-            executable = "ffmpeg" if backend == "ffmpeg" else "yt-dlp"
-            found = shutil.which(executable)
-            if backend == "yt-dlp":
-                from .extractor import resolve_ytdlp
-                found = resolve_ytdlp()
+            from .extractor import resolve_ytdlp
+            from .hls import resolve_ffmpeg
+
+            found = resolve_ffmpeg() if backend == "ffmpeg" else resolve_ytdlp()
             if not found:
-                self.error.emit(f"{executable} is required for this video download")
+                self.error.emit(f"{backend} is required for this video download")
                 return None
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
             requested_name = "".join(c for c in requested_name if ord(c) >= 32).strip()
-            if requested_name:
+            if source_type == SOURCE_VIDEO:
+                stem = "audio" if audio_choice else "video"
+            elif requested_name:
                 stem = (
                     media_requested_stem(requested_name) if media_page
                     else requested_name.rsplit(".", 1)[0]
@@ -1751,8 +2107,9 @@ class QueueManager(QObject):
             else:
                 path_part = urlparse(url).path.rsplit("/", 1)[-1]
                 stem = path_part.rsplit(".", 1)[0] if "." in path_part else "video"
-            filename = media_output_filename(stem, ".mp4") if media_page else f"{stem}.mp4"
-            category = "Videos"
+            suffix = f".{_chosen_extension(video_container, audio_choice) or 'mp4'}"
+            filename = media_output_filename(stem, suffix) if media_page else f"{stem}{suffix}"
+            category = "Music" if audio_choice else "Videos"
         else:
             category = categorize(url)
             requested_name = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
@@ -1767,7 +2124,7 @@ class QueueManager(QObject):
         if out_dir:
             dest_dir = out_dir
         else:
-            dest_dir = self._resolve_category_dir(url, category=category if media_page else None)
+            dest_dir = self._resolve_category_dir(url, category=category if dedicated_video or media_page else None)
         return PreparedDownload(
             url=url,
             backend=backend,
@@ -1786,6 +2143,9 @@ class QueueManager(QObject):
             debrid_route=debrid_route,
             intake=intake,
             selected_files=selection,
+            video_height=video_height,
+            video_container=video_container,
+            audio_choice=audio_choice,
         )
 
     def commit_prepared(
@@ -1818,6 +2178,9 @@ class QueueManager(QObject):
             torrent_path=prepared.torrent_path,
             selected_files=prepared.selected_files,
             debrid_route=prepared.debrid_route,
+            video_height=prepared.video_height,
+            video_container=prepared.video_container,
+            audio_choice=prepared.audio_choice,
         )
         t.browser_cookies_seen = prepared.browser_cookies_seen
         with db.connect() as conn:
@@ -1828,8 +2191,8 @@ class QueueManager(QObject):
                      created_at, category, backend, filename,
                      referrer, user_agent,
                      source_type, info_hash, torrent_name, torrent_path,
-                     selected_files, debrid_route)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     selected_files, debrid_route, video_height, video_container, audio_choice)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     prepared.url,
@@ -1849,6 +2212,9 @@ class QueueManager(QObject):
                     prepared.torrent_path,
                     torrent.serialize_file_selection(prepared.selected_files),
                     prepared.debrid_route,
+                    prepared.video_height,
+                    prepared.video_container,
+                    prepared.audio_choice,
                 ),
             )
             t.id = cur.lastrowid
@@ -2172,6 +2538,17 @@ class QueueManager(QObject):
                     is_file = os.path.isfile(reported_text) if exists else None
                 except OSError:
                     exists = is_file = None
+            if t.source_type == SOURCE_VIDEO:
+                # Publication exceptions can include the title in the destination path.
+                self._diag(
+                    "extractor.publish", "engine_output_rejected", "ERROR",
+                    task_id=t.id, engine="yt-dlp", stage="validate_engine_output",
+                    **_video_error_facts(exc),
+                    absolute=facts["absolute"], depth=facts["depth"],
+                    same_drive=facts["same_drive"], within_expected_root=facts["within_expected_root"],
+                    exists=exists, is_file=is_file,
+                )
+                return
             self._diag(
                 "extractor.publish", "engine_output_rejected", "ERROR",
                 task_id=t.id, exc=exc,
@@ -2212,7 +2589,9 @@ class QueueManager(QObject):
                 task_id=t.id, engine="yt-dlp",
                 entries=len(names),
                 candidates=len(candidates),
-                exts=sorted({os.path.splitext(name)[1].lower() for name in names}),
+                exts=[] if t.source_type == SOURCE_VIDEO else sorted(
+                    {os.path.splitext(name)[1].lower() for name in names}
+                ),
                 reported_exists=reported_exists,
                 single_candidate=len(candidates) == 1,
             )
@@ -2220,7 +2599,8 @@ class QueueManager(QObject):
             pass
 
     def _publish_extractor_output(
-        self, work: WorkDirectory, reported: str, requested: str, *, use_media_suffix: bool = False
+        self, work: WorkDirectory, reported: str, requested: str, *,
+        use_media_suffix: bool = False, video: bool = False, container: str = "",
     ):
         """Publish the run's finished file, tolerating a stale reported name.
 
@@ -2231,16 +2611,42 @@ class QueueManager(QObject):
         and emptiness both still fail closed, and the fallback candidate goes
         through the same validation as any reported path.
         """
+        def media_name(path: str) -> str:
+            suffix = os.path.splitext(path)[1]
+            if video and suffix.lower() not in _VIDEO_SUFFIXES:
+                raise _UnplayableVideoError("Unsupported media suffix")
+            if not _is_finished_media_file(path):
+                raise OutputPathError("yt-dlp output is not the finished media file")
+            return media_output_filename(media_requested_stem(requested), suffix)
+
+        def publish(source, name):
+            options = {}
+            if container:
+                # An explicit format is a promise about the file, not its name:
+                # the suffix and the file's own header must both agree. The header
+                # is read from the same pinned file that is then published.
+                from .extractor import HEAD_BYTES, container_head_matches
+
+                # A stale reported name is still a missing file, which the caller
+                # recovers from, so existence is settled before the suffix.
+                if validate_engine_output(work, source).suffix.lower() != f".{container}":
+                    raise _WrongContainerError("Output is not the requested video format")
+
+                def verify_head(head: bytes) -> None:
+                    if not container_head_matches(head, container):
+                        raise _WrongContainerError("Output is not the requested video format")
+
+                options = {"verify_head": verify_head, "head_bytes": HEAD_BYTES}
+            size = [0]
+            published, identity = publish_output(
+                work, source, name, return_identity=True, size_out=size, **options,
+            )
+            return published, identity, size[0]
+
         if reported:
-            public_name = requested
-            if use_media_suffix:
-                if not _is_finished_media_file(reported):
-                    raise OutputPathError("yt-dlp output is not the finished media file")
-                public_name = media_output_filename(
-                    media_requested_stem(requested), os.path.splitext(reported)[1]
-                )
+            public_name = media_name(reported) if use_media_suffix else requested
             try:
-                return publish_output(work, reported, public_name, return_identity=True)
+                return publish(reported, public_name)
             except MissingEngineOutputError as missing:
                 rejection = missing
         else:
@@ -2248,14 +2654,16 @@ class QueueManager(QObject):
         candidates = _engine_output_candidates(work)
         if use_media_suffix:
             candidates = [path for path in candidates if _is_finished_media_file(path)]
+        if video and not candidates:
+            raise _UnplayableVideoError("No finished media file")
         if len(candidates) != 1:
             raise rejection
         published_suffix = os.path.splitext(candidates[0])[1]
         fallback = (
-            media_output_filename(media_requested_stem(requested), published_suffix) if use_media_suffix
+            media_name(candidates[0]) if use_media_suffix
             else validate_public_filename(os.path.splitext(requested)[0] + published_suffix)
         )
-        return publish_output(work, candidates[0], fallback, return_identity=True)
+        return publish(candidates[0], fallback)
 
     def _debrid_credential_facts(self) -> dict:
         """Configured-or-not, as booleans. Never the credential itself."""
@@ -3655,6 +4063,11 @@ class QueueManager(QObject):
         t = self.tasks.get(tid)
         if not t:
             return
+        if t.backend == "yt-dlp" and t.source_type == SOURCE_VIDEO:
+            # A refused resume ends the attempt. Retry retires its old work.
+            self._extractor_paused_work.discard(tid)
+        if t.phase == PHASE_PREPARING:
+            t.phase = ""
         # Retire pre-add work, but never lose a dispatched add's ownership.
         self._void_torrent_attempt(tid)
         if not self._add_in_flight(tid):
@@ -3667,27 +4080,95 @@ class QueueManager(QObject):
         self._maybe_start_next()
 
     def _cleanup_engine_work(
-        self, work: WorkDirectory | None, task_id: int | None = None
+        self, work: WorkDirectory | None, task_id: int | None = None, *, video: bool = False,
+        busy_retries: tuple[int, ...] = (),
     ) -> None:
         if work is None:
             return
         try:
             cleanup_work_directory(work)
         except (OSError, OutputPathError) as exc:
+            if busy_retries and _video_error_facts(exc).get("winerror") in _BUSY_WINERRORS:
+                if work not in self._busy_cleanups:
+                    self._busy_cleanups.append(work)
+                QTimer.singleShot(busy_retries[0], lambda: self._cleanup_engine_work(
+                    work, task_id, video=video, busy_retries=busy_retries[1:]))
+                return
+            self._busy_cleanups[:] = [item for item in self._busy_cleanups if item != work]
+            if video:
+                self._diag("extractor.publish", "work_cleanup", "WARNING",
+                           task_id=task_id, result="failure", **_video_error_facts(exc))
+                self.error.emit("Could not clean private output directory.")
+                return
             self._diag("extractor.publish", "work_cleanup", "WARNING",
                        task_id=task_id, result="failure", exc=exc)
             self.error.emit(f"Could not clean private output directory: {exc}")
         else:
+            self._busy_cleanups[:] = [item for item in self._busy_cleanups if item != work]
             self._diag("extractor.publish", "work_cleanup", "INFO",
                        task_id=task_id, result="success")
+
+    def _group_settled(self, proc, group, on_settled) -> None:
+        """Call on_settled(confirmed) once the run's process group is settled.
+
+        One settlement per group, shared by every waiter (stop, cancel, natural
+        exit). Confirmed only when the launcher exited AND the group was then
+        seen empty. A deadline or an undecidable group settles as unconfirmed,
+        which finishes the queue operation but keeps the ownership record: only
+        a confirmation (here) or the launcher's own exit finding the group empty
+        (launcher_ended) releases it. Only the group is polled, never a Qt object.
+        """
+        if group.verdict is not None:
+            on_settled(group.verdict)
+            return
+        group.waiters.append(on_settled)
+        if group.polling:
+            return
+        group.polling = True
+        deadline = time.monotonic() + _EXTRACTOR_STOP_SECONDS
+
+        def finish(confirmed: bool) -> None:
+            group.verdict = confirmed
+            group.polling = False
+            if confirmed:
+                self._extractor_groups.pop(proc, None)
+            waiters, group.waiters = group.waiters, []
+            for waiter in waiters:
+                waiter(group.verdict)
+
+        def poll() -> None:
+            state = group.probe()
+            if state is True:
+                finish(True)
+            elif state is None or time.monotonic() >= deadline:
+                finish(False)
+            else:
+                QTimer.singleShot(25, poll)
+
+        poll()
 
     def _stop_engine_process(
         self,
         proc: QProcess | tuple[QProcess | None, ...] | None,
         work: WorkDirectory | None,
         on_stopped=None,
+        *,
+        video: bool = False,
+        extractor_tree: bool = False,
+        keep_work: bool = False,
     ) -> None:
+        """Stop engine processes, then clean `work` once nothing can still be writing to it.
+
+        extractor_tree marks yt-dlp launchers. On Windows their whole process tree is ended: the
+        launcher starts a second yt-dlp, which starts FFmpeg, and ending only the launcher leaves
+        both writing. In that mode on_stopped receives whether the tree is confirmed gone.
+        keep_work leaves a confirmed-stopped directory alone (Pause). `work` is the directory the
+        run owns either way; an unconfirmed stop never cleans it.
+        """
         completed = False
+        tree_confirmed = True
+        windows_tree = extractor_tree and sys.platform == "win32"
+        recorded: list[QProcess] = []
         processes = proc if isinstance(proc, tuple) else (proc,)
         remaining: list[QProcess] = []
         for candidate in processes:
@@ -3699,8 +4180,23 @@ class QueueManager(QObject):
             if completed:
                 return
             completed = True
-            self._cleanup_engine_work(work)
-            if on_stopped is not None:
+            if not remaining:
+                # Settled in full: nothing is left for quit to account for. A stop given up on keeps
+                # its record (and its directory out of reuse) until quit.
+                for engine in recorded:
+                    self._extractor_stopping.pop(engine, None)
+            if not tree_confirmed:
+                # A writer may still own this directory: never clean it.
+                self._diag("extractor", "stop_unconfirmed", "WARNING", work_kept=work is not None)
+            elif keep_work:
+                pass
+            elif video:
+                self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(extractor_tree))
+            else:
+                self._cleanup_engine_work(work, **_stop_cleanup_options(extractor_tree))
+            if extractor_tree:
+                on_stopped(tree_confirmed)
+            elif on_stopped is not None:
                 on_stopped()
 
         if not remaining:
@@ -3715,17 +4211,91 @@ class QueueManager(QObject):
             if not remaining:
                 _complete()
 
+        def _stop_windows_extractor(engine):
+            nonlocal tree_confirmed
+            tree_confirmed = False
+            # The stop record is what quit reads while this stop is unsettled, so it exists before
+            # anything can go wrong. Its verdict stays False when no tree stop could be dispatched,
+            # and holds the helper's result once it has settled (Qt reports a finished process once).
+            record = {"helper": None, "work": work, "verdict": False}
+            self._extractor_stopping[engine] = record
+            recorded.append(engine)
+            argv = _windows_taskkill_argv(engine.processId())
+            if argv is None:
+                engine.kill()
+                return
+            # Either process can exit first. Keep the helper in the stop
+            # until its outcome is known, even if the launcher is gone.
+            helper = QProcess(self)
+            remaining.append(helper)
+            record["helper"], record["verdict"] = helper, None
+
+            def settled(code, *_args):
+                nonlocal tree_confirmed
+                if helper not in remaining:
+                    return
+                tree_confirmed = code == 0
+                record["verdict"] = tree_confirmed
+                helper.deleteLater()
+                if not tree_confirmed and engine in remaining:
+                    engine.kill()
+                _process_stopped(helper)
+
+            helper.finished.connect(settled)
+            helper.errorOccurred.connect(lambda err: settled(1) if err == QProcess.FailedToStart else None)
+            helper.start(argv[0], argv[1:])
+
+        group_stops: list[QProcess] = []
+
+        def _stop_group(engine, group) -> None:
+            # Linux: the run leads a process group of its own. The group, not
+            # the launcher, must be gone before anything may reuse or clean
+            # its directory, and every waiter shares one verdict.
+            nonlocal tree_confirmed
+            group_stops.append(engine)
+            group.note_state(engine)
+            if not group.kill(engine):
+                tree_confirmed = False
+
+            def settle(confirmed: bool) -> None:
+                nonlocal tree_confirmed
+                if engine not in remaining:
+                    return
+                if not confirmed:
+                    tree_confirmed = False
+                _process_stopped(engine)
+
+            self._group_settled(engine, group, settle)
+
         for candidate in tuple(remaining):
+            group = self._extractor_groups.get(candidate)
+            if group is not None:
+                _stop_group(candidate, group)
+                continue
             candidate.finished.connect(
                 lambda *_args, stopped=candidate: _process_stopped(stopped)
             )
             if candidate.state() == QProcess.NotRunning:
                 _process_stopped(candidate)
+            elif windows_tree:
+                _stop_windows_extractor(candidate)
             else:
                 candidate.terminate()
 
+        def _collect_late_results() -> None:
+            # A busy GUI thread delays Qt's delivery of results that already exist; asking settles them.
+            if windows_tree:
+                for candidate in tuple(remaining):
+                    try:
+                        candidate.waitForFinished(0)
+                    except RuntimeError:
+                        pass
+
         def _force_kill() -> None:
+            _collect_late_results()  # a process that has already finished is not killed
             for candidate in tuple(remaining):
+                if any(candidate is stop for stop in group_stops):
+                    continue  # the group settlement alone completes (and bounds) its stop
                 try:
                     if candidate.state() != QProcess.NotRunning:
                         candidate.kill()
@@ -3734,7 +4304,18 @@ class QueueManager(QObject):
                 except RuntimeError:
                     _process_stopped(candidate)
 
+        def _give_up() -> None:
+            nonlocal tree_confirmed
+            _collect_late_results()
+            if not completed:
+                # The tree is not known to be gone or its launcher is not reaped, so the directory
+                # stays out of reuse and cleanup; the stop record keeps it for quit.
+                tree_confirmed = False
+                _complete()
+
         QTimer.singleShot(5000, _force_kill)
+        if windows_tree:
+            QTimer.singleShot(5000 + _EXTRACTOR_STOP_GRACE_MS, _give_up)
 
     def _retire_hls_run(self, tid: int) -> None:
         proc = self._hls_procs.pop(tid, None)
@@ -3753,16 +4334,175 @@ class QueueManager(QObject):
         self._extractor_line_buffer.pop(tid, None)
         work = self._extractor_work.pop(tid, None)
 
-        def _retired() -> None:
+        def _retired(*_confirmed) -> None:
             if self._extractor_pause_pending.get(tid) is pending_proc:
                 self._extractor_pause_pending.pop(tid, None)
             self._maybe_start_next()
 
-        self._stop_engine_process((proc, pending_proc), work, _retired)
+        task = self.tasks.get(tid)
+        if task is not None and (proc is not None or pending_proc is not None):
+            task.phase = ""
+            task.download_speed = 0
+        if pending_proc is not None and proc is None:
+            # The pending stop already owns the process. Detaching its work
+            # above asks that same callback to clean it instead of preserving it.
+            return
+        self._stop_engine_process((proc, pending_proc), work, _retired,
+                                  video=task is not None and task.source_type == SOURCE_VIDEO,
+                                  extractor_tree=sys.platform == "win32")
+
+    @Slot()
+    def stop_extractors_for_shutdown(self) -> None:
+        """Quit: no extractor run may keep writing once Cove has gone.
+
+        Covers every run still owned: starting, running, pausing or being
+        cancelled. Handlers are detached first, because a callback into a
+        torn-down queue would touch deleted Qt objects.
+        """
+        self._extractor_shutdown = True
+        deadline = time.monotonic() + _EXTRACTOR_SHUTDOWN_SECONDS
+        unconfirmed = 0
+        for proc, group in list(self._extractor_groups.items()):
+            group.waiters.clear()  # nothing may act on a settlement once quit has begun
+            try:
+                for notify in (proc.readyReadStandardOutput, proc.finished, proc.errorOccurred):
+                    try:
+                        notify.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+            except RuntimeError:
+                pass  # the Qt object is already gone
+            group.note_state(proc)
+            if not group.exited:  # still unreaped, so its identity is still ours to signal
+                group.kill(proc)
+                try:
+                    proc.waitForFinished(max(1, int((deadline - time.monotonic()) * 1000)))
+                except RuntimeError:
+                    pass
+                group.note_state(proc)
+            while group.probe() is False and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if group.probe() is not True:
+                unconfirmed += 1
+        self._extractor_groups.clear()
+        if sys.platform == "win32":
+            unconfirmed += self._stop_windows_extractors_for_shutdown(deadline)
+        if unconfirmed:
+            self._diag("extractor", "shutdown_unconfirmed", "WARNING", runs=unconfirmed)
+
+    def _stop_windows_extractors_for_shutdown(self, deadline: float) -> int:
+        """Windows quit: settle every extractor tree Cove still owns, then clean what cannot outlive it.
+
+        Runs while Cove is leaving, when Qt no longer delivers signals, so it starts its own
+        taskkill processes and waits for them directly. Every stop is settled before any directory
+        is touched. Only a taskkill that reported success, or an in-flight stop that did, confirms
+        a tree gone; a directory whose tree is not confirmed gone is kept. Confirmed directories are
+        then cleaned within what is left of the allowance (a paused run's included: nothing can reuse
+        it after Cove exits, since Resume after a restart starts a new run in a new directory), and
+        cleanup verifies each is still the directory Cove created. Returns how many launchers could
+        not be confirmed gone.
+        """
+        # Active runs, plus runs whose stop Cancel, Remove or Pause already started. A stop record
+        # holds the helper, its verdict and the directory whatever became of the queue's own state.
+        owned = {proc: {"work": self._extractor_work.get(tid)} for tid, proc in self._extractor_procs.items()}
+        for proc, record in self._extractor_stopping.items():
+            owned.setdefault(proc, {}).update(record)
+        self._extractor_stopping.clear()
+        # Runs paused earlier: their tree was confirmed gone when they paused and no launcher is left.
+        paused = [self._extractor_work[tid] for tid in self._extractor_paused_work
+                  if tid in self._extractor_work and tid not in self._extractor_procs
+                  and tid not in self._extractor_pause_pending]
+
+        def detach(*signals) -> None:
+            for signal in signals:
+                try:
+                    signal.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+
+        launches = []
+        for proc, item in owned.items():
+            running, argv = False, None
+            try:
+                # A callback into a torn-down queue would touch deleted Qt objects.
+                detach(proc.readyReadStandardOutput, proc.finished, proc.errorOccurred)
+                helper = item.get("helper")
+                if helper is not None:
+                    detach(helper.finished, helper.errorOccurred)
+                running = proc.state() != QProcess.NotRunning
+                argv = _windows_taskkill_argv(proc.processId()) if running else None
+            except RuntimeError:
+                pass  # the Qt object is already gone
+            killer = None
+            if argv is not None and time.monotonic() < deadline:
+                try:
+                    killer = subprocess.Popen(
+                        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except OSError:
+                    killer = None
+            launches.append((proc, item, running, killer))
+
+        unconfirmed, cleanable = 0, []
+        for proc, item, running, killer in launches:
+            code, helper, verdict = None, item.get("helper"), item.get("verdict")
+            if killer is not None:
+                try:
+                    code = killer.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass  # left to finish on its own; nothing is confirmed
+            # The stop already underway may have ended the tree before our own taskkill ran.
+            gone = code == 0 or verdict is True
+            if not gone and verdict is None and helper is not None:
+                try:
+                    gone = (helper.waitForFinished(max(0, int((deadline - time.monotonic()) * 1000)))
+                            and helper.exitStatus() == QProcess.NormalExit and helper.exitCode() == 0)
+                except RuntimeError:
+                    pass
+            if not gone and (running or "verdict" in item):
+                unconfirmed += 1
+            if running and not gone:
+                try:
+                    proc.kill()
+                except RuntimeError:
+                    pass
+            if gone and item["work"] is not None:
+                cleanable.append(item["work"])
+        # Directories whose stop had confirmed the tree gone and were waiting out busy files.
+        cleanable += [work for work in paused + self._busy_cleanups if work not in cleanable]
+        self._busy_cleanups.clear()
+        for work in cleanable:
+            self._clean_work_at_shutdown(work, deadline)
+        return unconfirmed
+
+    def _clean_work_at_shutdown(self, work: WorkDirectory, deadline: float) -> None:
+        """Remove a directory whose writers are confirmed gone, waiting out busy files within the allowance."""
+        while True:
+            if time.monotonic() >= deadline:  # leaving matters more than tidying: keep it, say so
+                self._diag("extractor.publish", "work_cleanup", "WARNING", result="retained", at="shutdown")
+                return
+            try:
+                cleanup_work_directory(work)
+            except (OSError, OutputPathError) as exc:
+                facts = _video_error_facts(exc)
+                busy = facts.get("winerror") in _BUSY_WINERRORS
+                if busy and time.monotonic() + 0.05 < deadline:
+                    time.sleep(0.05)
+                    continue
+                self._diag("extractor.publish", "work_cleanup", "WARNING",
+                           result="retained" if busy else "failure", at="shutdown", **facts)
+            else:
+                self._diag("extractor.publish", "work_cleanup", "INFO", result="success", at="shutdown")
+            return
 
     def pause(self, tid: int) -> None:
         t = self.tasks.get(tid)
-        if not t or t.status not in {"active", "queued"}:
+        if not t or t.status not in {"active", "queued"} or tid in self._extractor_pause_pending:
+            return
+        if t.status == "queued" and tid in self._extractor_paused_work:
+            # A queued resume has not acquired a new writer yet.
+            self._mark_paused(tid)
             return
         proc = None
         work = None
@@ -3773,6 +4513,8 @@ class QueueManager(QObject):
             self._hls_line_buffer.pop(tid, None)
             work = self._hls_work.pop(tid, None)
         elif tid in self._extractor_procs or tid in self._extractor_work:
+            t.phase = ""
+            t.download_speed = 0
             proc = self._extractor_procs.pop(tid, None)
             self._extractor_output.pop(tid, None)
             self._extractor_final_path.pop(tid, None)
@@ -3780,22 +4522,43 @@ class QueueManager(QObject):
             work = self._extractor_work.get(tid)
             if proc is not None and work is not None:
                 self._extractor_pause_pending[tid] = proc
+                t.phase = PHASE_PAUSING
+                self.task_changed.emit(tid)
 
-                def _paused_after_stop():
+                def _paused_after_stop(tree_confirmed):
                     if self._extractor_pause_pending.get(tid) is not proc:
                         return
-                    if tid not in self.tasks or self._extractor_work.get(tid) is not work:
-                        return
                     self._extractor_pause_pending.pop(tid, None)
-                    self._extractor_paused_work.add(tid)
+                    if self.tasks.get(tid) is not t or self._extractor_work.get(tid) is not work:
+                        if tree_confirmed:
+                            if t.source_type == SOURCE_VIDEO:
+                                self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(True))
+                            else:
+                                self._cleanup_engine_work(work, **_stop_cleanup_options(True))
+                        if not self._publication_shutdown:
+                            self._maybe_start_next()
+                        return
+                    t.phase = ""
+                    if tree_confirmed and t.audio_choice:
+                        # The engine continues a partial file purely by its name, and by the
+                        # time this resumes the site may offer another source. Nothing can
+                        # show that the bytes still belong together, so audio starts again.
+                        self._extractor_work.pop(tid, None)
+                        self._cleanup_engine_work(work, video=True, **_stop_cleanup_options(True))
+                    elif tree_confirmed:
+                        self._extractor_paused_work.add(tid)
+                    else:
+                        # The launcher alone exited. A surviving worker may
+                        # still own this directory, so never reuse or clean it.
+                        self._extractor_work.pop(tid, None)
                     self._mark_paused(tid)
 
-                self._stop_engine_process(proc, None, _paused_after_stop)
+                self._stop_engine_process(proc, work, _paused_after_stop, extractor_tree=True, keep_work=True)
                 return
         if proc is not None or work is not None:
             # ffmpeg can't be suspended: pause kills the process and resume
             # relaunches from scratch.
-            self._stop_engine_process(proc, work)
+            self._stop_engine_process(proc, work, video=t.source_type == SOURCE_VIDEO)
             self._mark_paused(tid)
             return
         if t.status == "active" and not t.gid and t.backend == "aria2":
@@ -4128,6 +4891,11 @@ class QueueManager(QObject):
                 # relaunch fresh — otherwise Retry leaves it stuck "queued".
                 self._spawn(self.rpc.remove, t.gid, on_fail=lambda *_: None)
                 t.gid = None
+            if t.status == "error" and t.source_type == SOURCE_VIDEO:
+                t.filename = _video_placeholder(t.video_container, t.audio_choice)
+            if t.backend == "yt-dlp":
+                t.completed_bytes = t.total_bytes = 0
+                t.reset_display_progress()
             t.status = "queued"
             t.error = None
             self._persist(t)
@@ -4372,6 +5140,7 @@ class QueueManager(QObject):
         self._void_torrent_attempt(tid)
         self._removing.pop(tid, None)
         self._pending_launch.pop(tid, None)
+        self._extractor_paused_work.discard(tid)
         self.tasks.pop(tid, None)
         self._cmd_gen.pop(tid, None)
         self._desired_paused.pop(tid, None)
@@ -4840,7 +5609,7 @@ class QueueManager(QObject):
             t = self.tasks.get(tid)
             if t and t.status == "paused":
                 self.resume(tid)
-        self._auto_paused.clear()
+        self._auto_paused.intersection_update(self._extractor_pause_pending)
         self._maybe_start_next()
 
     def stop_queue(self) -> None:
@@ -4877,7 +5646,7 @@ class QueueManager(QObject):
                 t = self.tasks.get(tid)
                 if t and t.status == "paused":
                     self.resume(tid)
-            self._auto_paused.clear()
+            self._auto_paused.intersection_update(self._extractor_pause_pending)
             if self._running:
                 self._maybe_start_next()
         else:
@@ -4885,20 +5654,14 @@ class QueueManager(QObject):
             self._pause_everything()
 
     def _pause_everything(self) -> None:
-        """Queue-wide pause: terminate ffmpeg/yt-dlp processes and pause all
-        aria2 downloads. Active tasks are marked paused even if the pause_all
-        RPC fails - the video processes are already gone by then, so leaving
-        their tasks "active" would persist a state that cannot resume."""
+        """Extractors settle on their own exit, independently of aria2's pause_all."""
         for tid in set(self._hls_procs) | set(self._hls_work):
             self._retire_hls_run(tid)
-        for tid in set(self._extractor_procs) | set(self._extractor_work):
-            self._retire_extractor_run(tid)
+        for tid in list(self._extractor_procs):
+            self.pause(tid)
         self._hls_duration.clear()
         self._hls_stderr.clear()
         self._hls_line_buffer.clear()
-        self._extractor_output.clear()
-        self._extractor_final_path.clear()
-        self._extractor_line_buffer.clear()
 
         epoch = self._queue_epoch
 
@@ -5147,6 +5910,24 @@ class QueueManager(QObject):
             )
         return address
 
+    def video_lookup_plan(self, url: str) -> tuple[str, str]:
+        """Engine and bound source address for one video info lookup.
+
+        A lookup is network traffic like the download it precedes, so it passes
+        the same named-interface policy. A refusal is final: there is no
+        unbound fallback, and a lookup that is refused leaves Auto unaffected.
+        """
+        from .extractor import VideoInfoUnavailable, resolve_ytdlp
+
+        executable = resolve_ytdlp()
+        if not executable:
+            raise VideoInfoUnavailable("yt-dlp is required to get video info.")
+        probe = DownloadTask(id=-1, url=url, out_dir="", backend="yt-dlp", source_type=SOURCE_VIDEO)
+        try:
+            return executable, self._media_engine_source_address(probe)
+        except netiface.NetworkInterfaceUnavailable as exc:
+            raise VideoInfoUnavailable(str(exc)) from None
+
     def _launch_hls(self, t: DownloadTask) -> None:
         try:
             self._media_engine_source_address(t)
@@ -5288,17 +6069,42 @@ class QueueManager(QObject):
         proc.errorOccurred.connect(on_error)
         proc.start(cmd[0], cmd[1:])
 
+    def _reusable_extractor_work(self, t: DownloadTask) -> WorkDirectory | None:
+        candidate = self._extractor_work.get(t.id)
+        if candidate is None or t.id not in self._extractor_paused_work:
+            return None
+        try:
+            work_info = candidate.path.lstat()
+            destination_info = candidate.destination.stat()
+            if (stat.S_ISDIR(work_info.st_mode)
+                    and stat.S_ISDIR(destination_info.st_mode)
+                    and (work_info.st_dev, work_info.st_ino) == (candidate.device, candidate.inode)
+                    and (destination_info.st_dev, destination_info.st_ino)
+                    == (candidate.destination_device, candidate.destination_inode)
+                    and os.path.realpath(t.out_dir) == str(candidate.destination)):
+                return candidate
+        except OSError:
+            pass
+        return None
+
     def _launch_extractor(self, t: DownloadTask) -> None:
+        if (t.id in self._extractor_procs or t.id in self._extractor_pause_pending
+                or self._extractor_shutdown):
+            return
         try:
             source_address = self._media_engine_source_address(t)
         except netiface.NetworkInterfaceUnavailable as exc:
             self._fail_task(t.id, str(exc))
             return
         from .extractor import (
+            FINAL_PATH_MARKER,
+            MAX_PROGRESS_LINE,
             _is_media_page_url,
             parse_ytdlp_final_path,
             parse_ytdlp_progress,
+            parse_ytdlp_title,
             resolve_ytdlp,
+            video_title_stem,
             ytdlp_command,
             ytdlp_request_handlers,
         )
@@ -5318,37 +6124,39 @@ class QueueManager(QObject):
                     'Update yt-dlp and its dependencies, or select "Any interface" under Settings → BitTorrent.',
                 )
                 return
+        if t.audio_choice:
+            from .hls import resolve_ffmpeg
 
-        use_media_suffix = _is_media_page_url(t.url)
-        requested = t.filename or "video.mp4"
+            if not resolve_ffmpeg():
+                # The engine would only notice after transferring everything.
+                self._diag_task_failed(t, "audio_ffmpeg_missing")
+                self._fail_task(t.id, _AUDIO_FFMPEG_MISSING)
+                return
+
+        video = t.source_type == SOURCE_VIDEO
+        use_media_suffix = video or _is_media_page_url(t.url)
+        # What an explicit choice promises the finished file to be; "" when Auto.
+        extension = _chosen_extension(t.video_container, t.audio_choice)
+        requested = t.filename or _video_placeholder(t.video_container, t.audio_choice)
         try:
             requested = validate_public_filename(requested)
         except OutputPathError as exc:
             self._fail_task(t.id, f"Could not prepare private output directory: {exc}")
             return
-        run_work = None
-        if t.id in self._extractor_paused_work:
-            candidate = self._extractor_work.get(t.id)
-            try:
-                work_info = candidate.path.lstat() if candidate else None
-                destination_info = candidate.destination.stat() if candidate else None
-                requested_destination = os.path.realpath(t.out_dir)
-                reusable = bool(
-                    candidate
-                    and work_info
-                    and destination_info
-                    and stat.S_ISDIR(work_info.st_mode)
-                    and stat.S_ISDIR(destination_info.st_mode)
-                    and (work_info.st_dev, work_info.st_ino) == (candidate.device, candidate.inode)
-                    and (destination_info.st_dev, destination_info.st_ino)
-                    == (candidate.destination_device, candidate.destination_inode)
-                    and requested_destination == str(candidate.destination)
-                )
-            except OSError:
-                reusable = False
-            self._extractor_paused_work.discard(t.id)
-            if reusable:
-                run_work = candidate
+        isolated = sys.platform.startswith("linux")
+        if isolated and not extractor_group.isolation_available():
+            self._diag_task_failed(t, "extractor_isolation_unavailable")
+            self._fail_task(t.id, _EXTRACTOR_ISOLATION_MESSAGE)
+            return
+        # Recheck ownership at the point of use after the launch gates.
+        run_work = self._reusable_extractor_work(t)
+        self._extractor_paused_work.discard(t.id)
+        if run_work is not None and t.video_container and _final_output_present(run_work, t.video_container):
+            # The previous run may have been stopped while writing that file, and
+            # yt-dlp would call it finished. Do not reuse this directory: start in a
+            # fresh private one and let the old one be retired and cleaned as usual.
+            self._diag("extractor", "fresh_work_after_unfinished_output", "INFO", task_id=t.id)
+            run_work = None
 
         if run_work is None:
             self._retire_extractor_run(t.id)
@@ -5366,78 +6174,208 @@ class QueueManager(QObject):
         environment.insert("COVE_YTDLP_WORK", str(run_work.path).replace("%", "%%"))
         cmd = ytdlp_command(
             t.url,
-            os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s"),
+            os.path.join("${COVE_YTDLP_WORK}", f"{_EXTRACTOR_STEM}.%(ext)s"),
             executable=executable,
             source_address=source_address,
-            cookies=t.cookies,
+            print_title=video,
+            cookies="" if video else t.cookies,
             referrer=t.referrer,
             user_agent=t.user_agent,
+            **({"height": t.video_height} if t.video_height else {}),
+            **({"container": t.video_container} if t.video_container else {}),
+            **({"audio": t.audio_choice} if t.audio_choice else {}),
         )
 
         proc = QProcess(self)
         proc.setProcessEnvironment(environment)
         proc.setProcessChannelMode(QProcess.MergedChannels)
+        program, arguments = cmd[0], cmd[1:]
+        if isolated:
+            try:
+                program, arguments = extractor_group.isolate(proc, program, arguments)
+            except extractor_group.IsolationUnavailable:
+                proc.deleteLater()
+                self._extractor_work.pop(t.id, None)
+                self._cleanup_engine_work(run_work, video=video)
+                self._diag_task_failed(t, "extractor_isolation_unavailable")
+                self._fail_task(t.id, _EXTRACTOR_ISOLATION_MESSAGE)
+                return
+        group = extractor_group.RunGroup() if isolated else None
         self._extractor_procs[t.id] = proc
         self._extractor_output[t.id] = ""
         self._extractor_work[t.id] = run_work
         self._extractor_final_path[t.id] = ""
         self._extractor_line_buffer[t.id] = ""
+        title_seen = False
+        unsupported_seen = False
+        oversized_tail = None
+        oversized_unsupported = False
+        invalid_final_report = False
+        combined = 0
+        done = known_total = 0
+        streams = {}
+
+        def consume_line(line):
+            nonlocal title_seen, combined, done, known_total, unsupported_seen
+            # Exclude machine records before truncation can separate a path from its marker.
+            if "__COVE_" not in line:
+                if line:
+                    if video and (oversized_unsupported or "Unsupported URL" in line):
+                        unsupported_seen = True
+                    self._extractor_output[t.id] = (self._extractor_output[t.id] + line + "\n")[-12000:]
+                return
+            if video and not title_seen:
+                title = parse_ytdlp_title(line)
+                if title is not None:
+                    title_seen = True
+                    t.filename = media_output_filename(
+                        video_title_stem(title), f".{extension or 'mp4'}")
+                    self.task_changed.emit(t.id)
+                    return
+            final_path = parse_ytdlp_final_path(line)
+            if final_path:
+                self._extractor_final_path[t.id] = final_path
+                return
+            info = parse_ytdlp_progress(line)
+            if not info:
+                return
+            if "combined" in info:
+                combined = info["combined"] or combined
+            elif info["status"] in (PHASE_MERGING, PHASE_CONVERTING):
+                t.phase = info["status"]
+                t.download_speed = 0
+            else:
+                # Each stream starts at zero. Retain its last measurement exactly
+                # once, including when yt-dlp repeats it in a finished record.
+                name = info["filename"]
+                previous, known, _ = streams.get(name, (0, 0, False))
+                count = max(previous, info["downloaded_bytes"])
+                exact = info["total_bytes"]
+                estimate = info["total_bytes_estimate"]
+                size = exact or (estimate if estimate > count else 0)
+                next_done = done - previous + count
+                next_total = known_total - known + size
+                if max(next_done, next_total) >= 2**63:
+                    return
+                streams[name] = (count, size, bool(exact))
+                done, known_total = next_done, next_total
+                t.phase = ""
+                t.download_speed = info["speed_bps"]
+            # before_dl can report only the audio size when video uses HLS.
+            # Use it as a lower bound only once every seen stream has an exact size.
+            total = 0
+            if streams and all(size for _, size, _ in streams.values()):
+                total = known_total
+                if all(is_exact for _, _, is_exact in streams.values()):
+                    total = max(total, combined)
+            t.total_bytes = total
+            t.completed_bytes = min(done, total - 1) if total else done
+            self.task_changed.emit(t.id)
 
         def on_read():
+            nonlocal oversized_tail, oversized_unsupported, invalid_final_report
             if self._extractor_procs.get(t.id) is not proc:
                 return
             data = proc.readAllStandardOutput().data().decode("utf-8", errors="replace")
-            self._extractor_output[t.id] = (self._extractor_output.get(t.id, "") + data)[-12000:]
             pending = self._extractor_line_buffer.get(t.id, "") + data
-            lines = pending.splitlines(keepends=True)
-            if lines and not lines[-1].endswith(("\n", "\r")):
-                self._extractor_line_buffer[t.id] = lines.pop()
-            else:
-                self._extractor_line_buffer[t.id] = ""
-            for raw_line in lines:
-                line = raw_line.rstrip("\r\n")
-                final_path = parse_ytdlp_final_path(line)
-                if final_path:
-                    self._extractor_final_path[t.id] = final_path
-                info = parse_ytdlp_progress(line)
-                if info:
-                    t.total_bytes = 1000
-                    t.completed_bytes = int(info["percent"] * 10)
-                    t.download_speed = int(info.get("speed_bps", 0))
-                    self.task_changed.emit(t.id)
+            lines = pending.replace("\r", "\n").split("\n")
+            self._extractor_line_buffer[t.id] = ""
+            for index, line in enumerate(lines):
+                if self._extractor_procs.get(t.id) is not proc:
+                    return
+                complete = index < len(lines) - 1
+                if oversized_tail is not None or len(line) > MAX_PROGRESS_LINE:
+                    if oversized_tail is None and line.startswith(FINAL_PATH_MARKER):
+                        invalid_final_report = True
+                    # Keep enough overlap to see split markers. An empty tail
+                    # discards the rest of a marked line, even after the marker rolls off.
+                    if oversized_tail != "":
+                        line = (oversized_tail or "") + line
+                        # A later marker can still disqualify the whole line.
+                        if video and "Unsupported URL" in line:
+                            oversized_unsupported = True
+                        oversized_tail = "" if "__COVE_" in line else line[-12000:]
+                    if complete:
+                        if oversized_tail:
+                            consume_line(oversized_tail)
+                        oversized_tail = None
+                        oversized_unsupported = False
+                elif complete:
+                    consume_line(line)
+                else:
+                    self._extractor_line_buffer[t.id] = line
 
         def on_finished(exit_code, _exit_status):
             if self._extractor_procs.get(t.id) is not proc:
                 proc.deleteLater()
                 return
             on_read()
+            if self._extractor_procs.get(t.id) is not proc:
+                return
+            pending = self._extractor_line_buffer.pop(t.id, "") or oversized_tail
+            if pending:
+                consume_line(pending)
+                if self._extractor_procs.get(t.id) is not proc:
+                    return
+            if proc in self._extractor_groups:
+                # The launcher is gone but its group is still owned (not yet seen empty): a
+                # writer may remain. Decide nothing about the directory until it is settled.
+                self._group_settled(proc, group, lambda confirmed: conclude(exit_code, confirmed))
+                return
+            conclude(exit_code, True)
+
+        def conclude(exit_code, confirmed):
+            if self._extractor_procs.get(t.id) is not proc:
+                return  # a stop took over while the group settled
             proc.deleteLater()
             self._extractor_procs.pop(t.id, None)
             self._extractor_pause_pending.pop(t.id, None)
             self._extractor_paused_work.discard(t.id)
             output = self._extractor_output.pop(t.id, "")
             reported = self._extractor_final_path.pop(t.id, "")
-            pending = self._extractor_line_buffer.pop(t.id, "")
-            if not reported and pending:
-                reported = parse_ytdlp_final_path(pending.rstrip("\r\n")) or ""
             work = self._extractor_work.pop(t.id, None) or run_work
             if t.id not in self.tasks:
-                self._cleanup_engine_work(work)
+                if confirmed:
+                    self._cleanup_engine_work(work, video=video)
                 return
-            if exit_code == 0:
+            if not confirmed:
+                # A writer may still own the directory: keep it, publish nothing, say so.
+                self._diag("extractor", "run_unsettled", "WARNING", task_id=t.id)
+                self._diag_task_failed(t, "extractor_unsettled")
+                t.status = "error"
+                t.error = _EXTRACTOR_UNSETTLED_MESSAGE
+                t.finished_at = time.time()
+            elif exit_code == 0:
                 self._diag("extractor.publish", "publish_begin", "INFO",
                            task_id=t.id, engine="yt-dlp",
-                           reported=bool(reported))
+                           reported=bool(reported) or invalid_final_report)
                 try:
-                    published, identity = self._publish_extractor_output(
-                        work, reported, requested, use_media_suffix=use_media_suffix
+                    if invalid_final_report:
+                        raise OutputPathError("Extractor final path report exceeded the line limit")
+                    published, identity, published_size = self._publish_extractor_output(
+                        work, reported, t.filename if video else requested,
+                        use_media_suffix=use_media_suffix, video=video,
+                        container=extension if video else "",
                     )
                 except (OSError, OutputPathError) as exc:
+                    t.completed_bytes = t.total_bytes = 0
                     self._diag_engine_work_shape(t, work, reported)
                     self._diag_engine_output_rejected(t, reported, work, exc)
-                    self._cleanup_engine_work(work, task_id=t.id)
+                    if not video:
+                        self._cleanup_engine_work(work, task_id=t.id)
                     t.status = "error"
-                    t.error = f"Could not publish extractor output: {exc}"
+                    if t.audio_choice and isinstance(exc, (_WrongContainerError, _UnplayableVideoError)):
+                        t.error = _audio_conversion_message(extension)
+                    elif t.audio_choice:
+                        t.error = "Could not publish the downloaded audio."
+                    elif isinstance(exc, _WrongContainerError):
+                        t.error = _video_conversion_message(t.video_container)
+                    elif isinstance(exc, _UnplayableVideoError):
+                        t.error = "The address did not give a playable video file."
+                    elif video:
+                        t.error = "Could not publish the downloaded video."
+                    else:
+                        t.error = f"Could not publish extractor output: {exc}"
                     t.finished_at = time.time()
                     self._diag_task_failed(t, "extractor_publish_failed")
                 else:
@@ -5446,18 +6384,22 @@ class QueueManager(QObject):
                     t.output_identity = identity
                     t.status = "completed"
                     t.finished_at = time.time()
-                    t.total_bytes = max(t.total_bytes, 1000)
-                    t.completed_bytes = t.total_bytes
+                    t.total_bytes = t.completed_bytes = published_size
                     t.error = None
                     self._diag("extractor.publish", "publish_success", "INFO",
                                task_id=t.id, engine="yt-dlp",
                                ext=os.path.splitext(published.name)[1].lower() or None)
                     self._diag("queue", "task_completed", "INFO", task_id=t.id,
                                backend=t.backend)
+                if video and t.status == "error":
+                    # A cleanup failure must not inherit the publication error as its context.
+                    self._cleanup_engine_work(work, task_id=t.id, video=True)
             else:
-                self._cleanup_engine_work(work)
+                self._cleanup_engine_work(work, video=video)
                 t.status = "error"
-                last_lines = "\n".join(output.splitlines()[-5:])
+                unsupported = unsupported_seen if video else "Unsupported URL" in output
+                if video:
+                    self._diag_task_failed(t, "video_unsupported" if unsupported else "video_failed")
                 if source_address and exit_code == 101:
                     t.error = (
                         "Live streams are not supported through a specific network interface. "
@@ -5469,15 +6411,32 @@ class QueueManager(QObject):
                         'Update yt-dlp or select "Any interface" under Settings → BitTorrent.'
                     )
                 else:
-                    t.error = last_lines or f"yt-dlp exited with code {exit_code}"
+                    if t.audio_choice:
+                        t.error = _NO_AUDIO if unsupported else _audio_failure_message(extension, output, exit_code)
+                    elif video and (t.video_height or t.video_container) and (
+                        "Requested format is not available" in output
+                    ):
+                        t.error = _video_unavailable_message(t.video_height, t.video_container)
+                    elif video and t.video_container and "Postprocessing" in output:
+                        t.error = _video_conversion_message(t.video_container)
+                    elif video:
+                        t.error = (
+                            "No downloadable video was found at this address." if unsupported else
+                            f"The video could not be downloaded (yt-dlp exit code {exit_code}). "
+                            "The site may require sign-in or block downloads."
+                        )
+                    else:
+                        t.error = "\n".join(output.splitlines()[-5:]) or f"yt-dlp exited with code {exit_code}"
                     if source_address and "Requested format is not available" in output:
                         t.error += (
                             "\nOnly direct HTTP formats are available through a specific network interface. "
                             'Select "Any interface" under Settings → BitTorrent, or use another source.'
                         )
-                    if source_address and "Unsupported URL" in output:
+                    if source_address and unsupported:
                         t.error += "\n" + _MEDIA_URL_UNSUPPORTED_MESSAGE
                 t.finished_at = time.time()
+            t.phase = ""
+            t.download_speed = 0
             self._persist(t)
             self.task_changed.emit(t.id)
             self._maybe_start_next()
@@ -5498,9 +6457,11 @@ class QueueManager(QObject):
             self._extractor_final_path.pop(t.id, None)
             self._extractor_line_buffer.pop(t.id, None)
             work = self._extractor_work.pop(t.id, None) or run_work
-            self._cleanup_engine_work(work)
+            self._cleanup_engine_work(work, video=video)
             if t.id not in self.tasks:
                 return
+            t.phase = ""
+            t.download_speed = 0
             t.status = "error"
             t.error = f"{cmd[0]} failed to start"
             t.finished_at = time.time()
@@ -5508,12 +6469,34 @@ class QueueManager(QObject):
             self.task_changed.emit(t.id)
             self._maybe_start_next()
 
+        if group is not None:
+            def launcher_ended(*_args) -> None:
+                # Fact 2: the launcher is reaped. If its group is already empty nothing is
+                # left to own; otherwise the record stays for a later settlement or quit.
+                group.exited = True
+                if group.probe() is True:
+                    self._extractor_groups.pop(proc, None)
+
+            def launch_failed(err) -> None:
+                # Qt's own report that the program never ran: nothing was ever in the group.
+                if err == QProcess.FailedToStart:
+                    group.exited = group.empty = True
+                    self._extractor_groups.pop(proc, None)
+
+            proc.finished.connect(launcher_ended)
+            proc.errorOccurred.connect(launch_failed)
         proc.readyReadStandardOutput.connect(on_read)
         proc.finished.connect(on_finished)
         proc.errorOccurred.connect(on_error)
-        proc.start(cmd[0], cmd[1:])
+        proc.start(program, arguments)
+        if group is not None:
+            group.adopt(proc)
+            if group.pgid and not group.empty:  # no PID, or already reported FailedToStart: nothing to own
+                self._extractor_groups[proc] = group
 
     def _launch(self, t: DownloadTask) -> None:
+        if t.id in self._extractor_procs or t.id in self._extractor_pause_pending:
+            return
         if not self._gofile_live(t):
             return
         if self._aria2_admission != "open" and self._aria2_bound(t):
@@ -5527,6 +6510,8 @@ class QueueManager(QObject):
             or self._add_in_flight(t.id)
         ):
             return
+        if t.status == "error" and t.source_type == SOURCE_VIDEO:
+            t.filename = _video_placeholder(t.video_container, t.audio_choice)
         t.status = "active"
         t.error = None
         # Every fresh attempt - a retry, a force-start, a resume that has to
@@ -5543,6 +6528,9 @@ class QueueManager(QObject):
         # percentage no running process stands behind. aria2 tasks keep
         # theirs: their gid already tells the attempts apart, and a status
         # poll corrects the count inside one poll period.
+        if t.backend == "yt-dlp":
+            t.total_bytes = 0
+            t.phase = PHASE_PREPARING
         if t.backend in ("ffmpeg", "yt-dlp"):
             t.completed_bytes = 0
             t.download_speed = 0
@@ -5559,6 +6547,8 @@ class QueueManager(QObject):
             self._persist(t)
         except Exception:
             # Nothing was dispatched yet: keep the row queued, without a phantom active slot.
+            if t.phase == PHASE_PREPARING:
+                t.phase = ""
             t.status = "queued"
             self.task_changed.emit(t.id)
             raise
@@ -6004,6 +6994,12 @@ class QueueManager(QObject):
         t.status = "paused"
         self._persist(t)
         self.task_changed.emit(tid)
+        if t.backend == "yt-dlp":
+            if self._publication_shutdown:
+                return
+            if tid in self._auto_paused and self._running and self._scheduler_allows:
+                self._auto_paused.discard(tid)
+                return self.resume(tid)
         self._maybe_start_next()
 
     def _mark_all_active_paused(self) -> None:
@@ -6012,7 +7008,8 @@ class QueueManager(QObject):
             # pause_all itself, so recording it as paused would describe a
             # backend state nothing ever asked for. If the removal is refused,
             # _restore_removal asserts its state explicitly instead.
-            if t.id in self._removing:
+            if (t.id in self._removing or t.id in self._extractor_pause_pending
+                    or t.id in self._extractor_procs):
                 continue
             if t.status == "active":
                 t.status = "paused"

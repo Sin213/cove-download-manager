@@ -1,0 +1,45 @@
+{
+  "architecture": "x86_64",
+  "archive_root": "ffmpeg-N-129398-gbfce5ca571-linux64-gpl",
+  "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-11-29-21-54/ffmpeg-N-129398-gbfce5ca571-linux64-gpl.tar.xz",
+  "size": 64816808,
+  "sha256": "8240b858d18ef9a725072d457fe9042e1aa7a9d87256759fb5f845c14b9d5acb",
+  "source": {
+    "builder_tag": "autobuild-2026-11-29-21-54",
+    "builder_commit": "2b1ff36a6947f76cfbd987bc2b4da4fd9c18e96a",
+    "ffmpeg_commit": "bfce5ca571a79b413a9e10f901f0ba23f342c6c9",
+    "release_tag": "ffmpeg-source-N-129398-gbfce5ca571",
+    "dependency_source_stages": 122,
+    "rav1e_cc": {
+      "version": "1.12.0",
+      "inferred": true
+    },
+    "assets": {
+      "ffmpeg": {
+        "name": "ffmpeg-N-129398-gbfce5ca571-source.tar.xz",
+        "size": 12559960,
+        "sha256": "b85852bbe809fc479e73be9e5a668d23117a645f1ddcb184bb777161d33bdb21"
+      },
+      "builder": {
+        "name": "ffmpeg-builds-autobuild-2026-11-29-21-54-source.tar.xz",
+        "size": 55260,
+        "sha256": "e499163a6dbbf87e119304aa8b72b83e64cd96bc22fc46fefb0e701ba3b8d8ff"
+      },
+      "dependencies": {
+        "name": "ffmpeg-N-129398-gbfce5ca571-dependencies-source.tar.xz",
+        "size": 904067236,
+        "sha256": "306c90376660083ae87daa1f80e8d95f516c0a189fdb61a4da728ad9a88ccfd1"
+      },
+      "manifest": {
+        "name": "SOURCE-MANIFEST.txt",
+        "size": 27820,
+        "sha256": "0b475f04e75a40a6ddc65fbf5776c964c5faa6aec3ad0f07824fed0f4ab689ab"
+      },
+      "checksums": {
+        "name": "SHA256SUMS",
+        "size": 436,
+        "sha256": "f29c72ab775908a834342cda6ac34e27d47a20c6d3f05c3e4d60753f84c8a042"
+      }
+    }
+  }
+}

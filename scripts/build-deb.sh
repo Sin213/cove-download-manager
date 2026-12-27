@@ -4,7 +4,7 @@
 # Output: release/cove-download-manager_<version>_amd64.deb
 #
 # Notes:
-# - Declares aria2 and yt-dlp dependencies so the package manager installs
+# - Declares aria2, yt-dlp, and ffmpeg dependencies so the package manager installs
 #   the command-line tools Cove launches from PATH.
 # - Builds the .deb manually with `ar` + `tar.xz`, no dpkg-deb dependency,
 #   so it works on Arch / non-Debian build hosts.
@@ -133,7 +133,7 @@ Version: $VERSION
 Architecture: $DEB_ARCH
 Maintainer: Cove <noreply@cove.local>
 Installed-Size: $INSTALLED_SIZE
-Depends: aria2, yt-dlp
+Depends: aria2, yt-dlp, ffmpeg
 Section: net
 Priority: optional
 Homepage: https://github.com/Sin213/cove-download-manager

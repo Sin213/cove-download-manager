@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import time
 from dataclasses import asdict, fields, replace
+import signal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -305,6 +306,13 @@ def queue_env(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "connect", lambda: original_connect(path))
     # Keep the debrid host-domain cache out of the real data directory.
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    import sys as _sys
+    if not _sys.platform.startswith("linux"):
+        # Tests that mock a Linux platform exercise queue policy with fake processes. Whether
+        # the host can start a session leader (Qt 6.6+ or setsid) must not decide that, and a
+        # Windows host has neither.
+        monkeypatch.setattr(queue_module.extractor_group, "isolation_available", lambda: True)
+        monkeypatch.setattr(queue_module.extractor_group, "isolate", lambda _proc, program, args: (program, list(args)))
 
     def _build(**settings_kwargs):
         settings = Settings(
@@ -3414,6 +3422,9 @@ class _FakeSignal:
     def connect(self, callback):
         self._callbacks.append(callback)
 
+    def disconnect(self):
+        self._callbacks.clear()
+
     def emit(self, *args):
         for callback in list(self._callbacks):
             callback(*args)
@@ -3452,6 +3463,13 @@ class _FakeQProcess:
 
     def setProcessEnvironment(self, environment):
         self.environment = environment
+
+    def setUnixProcessParameters(self, flags):
+        # Real Qt 6.6+ starts the child as a session leader. Fake runs have no PID.
+        self.unix_flags = flags
+
+    def processId(self):
+        return 0
 
     def state(self):
         if self.finish_on_state_check:
@@ -3533,6 +3551,14 @@ def _hls_private_path(proc):
 
 
 _EXTRACTOR_TEMPLATE = os.path.join("${COVE_YTDLP_WORK}", "movie.%(ext)s")
+_EXTRACTOR_PROGRESS = [
+    "--abort-on-unavailable-fragments", "--progress", "--print", "before_dl:__COVE_SIZE__:%(filesize,filesize_approx)j",
+    "--progress-template",
+    "download:__COVE_PROGRESS__:%(progress.status)s\t%(progress.downloaded_bytes)s\t"
+    "%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t"
+    "%(progress.filename)j",
+    "--progress-template", "postprocess:__COVE_POSTPROCESS__:%(progress.postprocessor)s %(progress.status)s",
+]
 
 
 def _extractor_private_path(proc):
@@ -3652,6 +3678,8 @@ def test_media_binding_any_keeps_golden_launch(media_binding_env, tmp_path, monk
     queue = env[0]
     queue.settings.torrent_network_interface = ""
     monkeypatch.setenv("HTTPS_PROXY", "http://user:SECRETPW@proxy.invalid:8080")
+    monkeypatch.delenv("APPDIR", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
 
     def forbidden_lookup(_name):
         pytest.fail("Any interface must not consult interface lookups")
@@ -3673,7 +3701,7 @@ def test_media_binding_any_keeps_golden_launch(media_binding_env, tmp_path, monk
         assert proc.program == "/usr/bin/yt-dlp"
         assert proc.args == [
             "--newline", "--no-playlist", "--merge-output-format", "mp4",
-            "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+            "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
             f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
             "bv*[height<=1080]+ba/b[height<=1080]/b", "--referer", "https://example.com/",
             "--user-agent", "TestUA", "-o", _EXTRACTOR_TEMPLATE, task.url,
@@ -3844,7 +3872,7 @@ def test_media_binding_extractor_exact_argv(media_binding_env, tmp_path, monkeyp
         "--source-address", "192.0.2.17",
         "--break-match-filters", "!is_live", "--newline", "--no-playlist",
         "--merge-output-format", "mp4", "--no-overwrites", "--no-post-overwrites",
-        "--progress", "--print", f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
+        *_EXTRACTOR_PROGRESS, "--print", f"after_move:{FINAL_PATH_MARKER}%(filepath)s",
         "-f", _BOUND_MEDIA_FORMAT, "--referer", "https://example.com/", "--user-agent", "TestUA",
         "-o", _EXTRACTOR_TEMPLATE, task.url,
     ]
@@ -4038,7 +4066,7 @@ def test_media_binding_any_ftp_keeps_original_argv(media_binding_env, tmp_path):
     proc = env[1].instances[0]
     assert proc.args == [
         "--newline", "--no-playlist", "--merge-output-format", "mp4",
-        "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+        "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
         _EXTRACTOR_TEMPLATE, task.url,
@@ -4331,7 +4359,7 @@ def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_p
     assert task.status == "active"
     assert proc.args == [
         "--newline", "--no-playlist", "--merge-output-format", "mp4",
-        "--no-overwrites", "--no-post-overwrites", "--progress", "--print",
+        "--no-overwrites", "--no-post-overwrites", *_EXTRACTOR_PROGRESS, "--print",
         f"after_move:{FINAL_PATH_MARKER}%(filepath)s", "-f",
         "bv*[height<=1080]+ba/b[height<=1080]/b", "-o",
         _EXTRACTOR_TEMPLATE, task.url,
@@ -4340,8 +4368,9 @@ def test_media_binding_extractor_any_non_youtube_golden(media_binding_env, tmp_p
 
 
 def test_fake_extractor_pause_preserves_and_resume_reuses_private_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, paused_proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4449,6 +4478,7 @@ def test_fake_extractor_pause_stop_setup_race_completes_exactly_once(
 def test_fake_extractor_pause_kill_fallback_completes(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     callbacks = []
     monkeypatch.setattr(queue_module.QTimer, "singleShot", lambda _ms, cb: callbacks.append(cb))
     queue, _rpc, _db_path = queue_env()
@@ -4475,6 +4505,7 @@ def test_fake_extractor_pause_kill_fallback_completes(
 def test_fake_extractor_remove_during_pause_owns_process_until_stopped(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4514,8 +4545,9 @@ def test_fake_extractor_remove_during_pause_owns_process_until_stopped(
 
 
 def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, rpc, _db_path = queue_env()
     rpc.pause_all = lambda: None
     _sync_spawn(queue)
@@ -4529,11 +4561,12 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
     queue.pause(task.id)
     queue.stop_queue()
 
-    assert task.status == "paused"
+    assert task.status == "active" and task.phase == "pausing"
     assert queue._extractor_pause_pending[task.id] is old_proc
     queue.start_queue()
 
-    assert task.status == "queued"
+    assert task.status == "active" and task.phase == "pausing"
+    assert old_proc.terminate_calls == 1
     assert fake_process.instances == [old_proc]
     assert old_proc.state() == fake_process.Running
 
@@ -4542,6 +4575,7 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
     new_proc = fake_process.instances[-1]
     new_work = _extractor_private_path(new_proc).parent
     assert new_proc is not old_proc
+    assert new_work == old_work
     assert task.status == "active"
     assert queue._extractor_procs[task.id] is new_proc
 
@@ -4554,6 +4588,8 @@ def test_fake_extractor_queue_pause_blocks_resume_until_pending_stops(
 def test_retire_extractor_deduplicates_active_and_pending_process(
     queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     work_path = _extractor_private_path(proc).parent
@@ -4578,8 +4614,9 @@ def test_retire_extractor_deduplicates_active_and_pending_process(
 
 
 def test_fake_extractor_removal_while_paused_cleans_preserved_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -4598,8 +4635,10 @@ def test_fake_extractor_removal_while_paused_cleans_preserved_work(
 
 
 def test_fake_extractor_active_removal_and_terminal_failure_clean_work(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     removed, removed_proc = _start_extractor(queue, fake_process, tmp_path, "removed.mp4")
     removed_work = _extractor_private_path(removed_proc).parent
@@ -4620,8 +4659,9 @@ def test_fake_extractor_active_removal_and_terminal_failure_clean_work(
 
 
 def test_fake_extractor_repeated_pause_resume_reuses_one_work_directory(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db_path = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     _running(queue)
@@ -5192,8 +5232,8 @@ def test_extractor_publishes_requested_stem_with_reported_media_suffix(
     queue._launch(task)
     assert task.status == "active"
     proc = processes.instances[-1]
-    proc.emit_output("[download] 42.5% of 10MiB\n")
-    assert task.completed_bytes == 425
+    proc.emit_output('__COVE_PROGRESS__:downloading\t4456448\t10485760\tNA\tNA\t"movie.mp4"\n')
+    assert (task.completed_bytes, task.total_bytes) == (4456448, 10485760)
 
     private = _extractor_private_path(proc).with_suffix(suffix)
     private.write_bytes(b"extractor output")
@@ -7693,8 +7733,10 @@ def test_an_adopted_external_aria2_download_has_no_deletion_authority(
 
 
 def test_removing_an_extractor_task_keeps_its_existing_behaviour(
-    queue_env, fake_process, tmp_path
+    queue_env, fake_process, tmp_path, monkeypatch
 ):
+    # An orderly POSIX stop: the fake has no PID, so a Windows tree-stop could never confirm it.
+    monkeypatch.setattr(queue_module, "sys", SimpleNamespace(platform="linux"))
     queue, _rpc, _db = queue_env()
     task, proc = _start_extractor(queue, fake_process, tmp_path)
     task.status = "active"
@@ -9538,6 +9580,37 @@ def test_prepare_url_ytdlp_and_hls_requests_are_still_committable(queue_env, mon
         assert queue.tasks[tid].backend == backend, url
 
 
+@pytest.mark.parametrize("bundled", [False, True])
+def test_hls_uses_appimage_ffmpeg_without_system_ffmpeg(
+    queue_env, fake_process, tmp_path, monkeypatch, bundled,
+):
+    q, _rpc, _db = queue_env()
+    appdir = tmp_path / "Cove AppDir"
+    executable = appdir / "usr" / "bin" / "ffmpeg"
+    monkeypatch.setenv("APPDIR", str(appdir))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    if bundled:
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        executable.chmod(0o755)
+
+    errors = []
+    q.error.connect(errors.append)
+    tid = q.add_url("https://example.com/live/stream.m3u8")
+
+    if not bundled:
+        assert tid is None
+        assert errors == ["ffmpeg is required for this video download"]
+        return
+
+    assert tid is not None
+    task = q.tasks[tid]
+    assert task.backend == "ffmpeg"
+    q._launch_hls(task)
+    assert fake_process.instances[-1].program == str(executable)
+    assert not errors
+
+
 @pytest.mark.parametrize(("url", "expected"), [
     ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", "Earthworm_moving.mp4"),
     ("https://commons.wikimedia.org/wiki/File:%E4%B8%96%E7%95%8C%3A%5C%3C%3E%22%7C%3F%2Ademo%2Ewebm",
@@ -9601,7 +9674,8 @@ def test_youtube_and_hls_keep_url_based_destinations(queue_env, tmp_path, monkey
 
 @pytest.mark.parametrize(("url", "requested", "expected"), [
     ("https://www.youtube.com/watch?v=fake", None, "video.mp4"),
-    ("https://youtu.be/clip%20name.webm", None, "clip%20name.mp4"),
+    # An unnamed YouTube paste uses a placeholder until yt-dlp supplies the title.
+    ("https://youtu.be/clip%20name.webm", None, "video.mp4"),
     ("https://example.com/stream%20name.m3u8", None, "stream%20name.mp4"),
     ("https://commons.wikimedia.org/wiki/File:Earthworm_moving.webm", "Custom%20Name.ogv", "Custom%20Name.mp4"),
 ])
@@ -11498,8 +11572,8 @@ def test_s08b1_database_untouched(queue_env, tmp_path, monkeypatch, legacy_cooki
         for cookie in _S08B1_SHAPES:
             _row(conn, cookies=cookie, created_at=1234.5)
     before = _s08b1_database_snapshot(path)
-    assert before[1] == (8,)
-    assert len(db._MIGRATIONS) == 8
+    assert before[1] == (11,)
+    assert len(db._MIGRATIONS) == 11
     traced = []
     original_connect = sqlite3.connect
 
@@ -12762,3 +12836,715 @@ def test_an_unknown_filename_is_not_precreated(queue_env, monkeypatch):
     _probe_prepared(queue, queue.tasks[tid])
 
     assert [e[0] for e in events] == ["add"]
+
+
+# --- Linux extractor lifecycle: whole-group stop ---------------------------------
+
+
+class _GroupFakeQProcess(_FakeQProcess):
+    """A fake whose launcher is real: a session leader with a real descendant."""
+
+    popens = []
+    script = "sleep 60 & echo $!; wait"  # a launcher with a descendant that outlives it if it is killed alone
+    leader = True  # False: the launcher has not become a group leader (the startup window)
+    ignore_kill = False  # True: a requested kill does not land yet (the launcher stays unreaped)
+
+    def start(self, program, args):
+        super().start(program, args)
+        self.popen = subprocess.Popen(
+            ["/bin/sh", "-c", type(self).script],
+            stdout=subprocess.PIPE, start_new_session=type(self).leader,
+        )
+        self.child_pid = int(self.popen.stdout.readline())
+        type(self).popens.append(self.popen)
+
+    def launcher_dies(self, exit_code):
+        """The launcher ends by itself (or is killed from outside); its descendant is untouched."""
+        self.popen.kill()
+        self.popen.wait()
+        self.finish(exit_code)
+
+    def processId(self):
+        return self.popen.pid if self.state_value != self.NotRunning else 0
+
+    def terminate(self):  # a launcher-only stop: the child would survive
+        self.terminate_calls += 1
+        if self.state_value != self.NotRunning and self.finish_on_terminate:
+            self.popen.terminate()
+            self.popen.wait()
+            self.finish(-15)
+
+    def kill(self):
+        self.kill_calls += 1
+        if self.ignore_kill:
+            return
+        if self.state_value != self.NotRunning:
+            self.popen.kill()
+            self.popen.wait()
+            self.finish(-9)
+
+    def waitForFinished(self, _msecs):
+        return self.state_value == self.NotRunning
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with open(f"/proc/{pid}/stat") as stat:
+        return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+
+
+_REAL_KILLPG = getattr(os, "killpg", None)  # tests patch os.killpg; cleanup must not depend on that (absent on Windows)
+
+
+@pytest.fixture
+def group_process(monkeypatch):
+    import signal as _signal
+    import sys as _sys
+
+    if not _sys.platform.startswith("linux"):
+        pytest.skip("real process groups need a Linux host")
+
+    _GroupFakeQProcess.instances = []
+    _GroupFakeQProcess.popens = []
+    _GroupFakeQProcess.leader = True
+    _GroupFakeQProcess.script = "sleep 60 & echo $!; wait"
+    monkeypatch.setattr(queue_module, "QProcess", _GroupFakeQProcess)
+    yield _GroupFakeQProcess
+    for proc in _GroupFakeQProcess.instances:
+        pid = getattr(proc, "child_pid", 0)
+        if isinstance(pid, int) and pid > 1:  # never 0 or 1: those would signal a whole group
+            try:
+                os.kill(pid, _signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    for popen in _GroupFakeQProcess.popens:
+        try:
+            _REAL_KILLPG(popen.pid, _signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        popen.kill()
+        popen.wait()
+        popen.stdout.close()
+
+
+@pytest.fixture
+def group_timers(monkeypatch):
+    pending = []
+    monkeypatch.setattr(queue_module.QTimer, "singleShot", lambda ms, cb: pending.append((ms, cb)))
+
+    def pump(until, seconds=3.0):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if until():
+                return True
+            ready = [item for item in pending if item[0] < 1000]
+            for item in ready:
+                pending.remove(item)
+                item[1]()
+            time.sleep(0.02)
+        return until()
+
+    pump.pending = pending
+    return pump
+
+
+def _group_start(queue, group_process, tmp_path):
+    task, proc = _start_extractor(queue, group_process, tmp_path)
+    _running(queue)
+    task.status = "active"
+    return task, proc, _extractor_private_path(proc).parent
+
+
+def test_extractor_pause_ends_the_whole_group_and_keeps_work_for_resume(
+    queue_env, group_process, group_timers, tmp_path
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"resumable")
+    assert getattr(proc, "unix_flags", None) is not None  # started as a session leader
+    child = proc.child_pid
+    assert _pid_alive(child)
+
+    queue.pause(task.id)
+
+    assert group_timers(lambda: task.status == "paused")
+    assert not _pid_alive(child) and proc.popen.poll() is not None
+    assert proc.terminate_calls == 0  # no launcher-only stop
+    assert task.id in queue._extractor_paused_work
+    assert queue._extractor_groups == {}
+    assert (work_path / "movie.mp4.part").read_bytes() == b"resumable"
+
+    queue.resume(task.id)
+    assert _extractor_private_path(group_process.instances[-1]).parent == work_path
+
+
+def test_extractor_pause_with_a_surviving_writer_never_reuses_the_directory(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"x")
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 0)
+    monkeypatch.setattr(queue_module.extractor_group.RunGroup, "probe", lambda self: False)
+
+    queue.pause(task.id)
+
+    assert group_timers(lambda: task.status == "paused")  # not stranded
+    assert task.id not in queue._extractor_paused_work
+    assert task.id not in queue._extractor_work
+    assert work_path.exists()  # never cleaned while a writer may remain
+    queue.resume(task.id)
+    assert _extractor_private_path(group_process.instances[-1]).parent != work_path
+
+
+def test_extractor_stop_blocked_by_permissions_is_unconfirmed_without_waiting(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    real_killpg = os.killpg
+
+    def refuse(pgid, sig):
+        if pgid == proc.popen.pid:
+            raise PermissionError
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", refuse)
+
+    queue.pause(task.id)
+
+    assert group_timers(lambda: task.status == "paused", seconds=1.0)
+    assert task.id not in queue._extractor_paused_work
+    assert work_path.exists()
+
+
+def test_extractor_cancel_cleans_only_when_the_group_is_confirmed_gone(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    started_next = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: started_next.append(True))
+
+    queue._retire_extractor_run(task.id)
+
+    assert group_timers(lambda: not work_path.exists())
+    assert not _pid_alive(proc.child_pid)
+    assert started_next == [True]
+
+    # Same cancel when termination cannot be confirmed: keep the directory, keep going.
+    task2, proc2, work2 = _group_start(queue, group_process, tmp_path)
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 0)
+    monkeypatch.setattr(queue_module.extractor_group.RunGroup, "probe", lambda self: False)
+    started_next.clear()
+
+    queue._retire_extractor_run(task2.id)
+
+    assert group_timers(lambda: started_next == [True])
+    assert work2.exists()
+
+
+def test_extractor_shutdown_stops_every_owned_run_and_detaches_callbacks(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    running, run_proc, _ = _group_start(queue, group_process, tmp_path)
+    pausing, pause_proc, _ = _group_start(queue, group_process, tmp_path)
+    queue.pause(pausing.id)  # its stop is still settling
+    assert pausing.id in queue._extractor_pause_pending
+    callbacks_seen = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: callbacks_seen.append("next"))
+
+    queue.stop_extractors_for_shutdown()
+
+    for proc in (run_proc, pause_proc):
+        assert proc.popen.poll() is not None
+        assert not _pid_alive(proc.child_pid)
+        assert proc.finished._callbacks == [] and proc.readyReadStandardOutput._callbacks == []
+        assert proc.errorOccurred._callbacks == []
+    assert queue._extractor_groups == {}
+    # Late events from the dying runs reach nobody.
+    run_proc.finished.emit(-9, 0)
+    pause_proc.finished.emit(-9, 0)
+    assert callbacks_seen == []
+    # Nothing starts once quit has begun.
+    third = queue.add_url("https://www.youtube.com/watch?v=again", out_dir=str(tmp_path), filename="b.mp4")
+    queue._launch_extractor(queue.tasks[third])
+    assert len(group_process.instances) == 2
+
+
+def test_extractor_launch_refuses_cleanly_when_isolation_is_unavailable(
+    queue_env, group_process, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    monkeypatch.setattr(queue_module.extractor_group, "isolation_available", lambda: False)
+    tid = queue.add_url("https://www.youtube.com/watch?v=fake", out_dir=str(tmp_path), filename="movie.mp4")
+    task = queue.tasks[tid]
+
+    queue._launch_extractor(task)
+
+    assert task.status == "error" and "process group" in task.error
+    assert group_process.instances == []
+    _assert_no_work_dirs(tmp_path)
+
+
+def _surviving_writer_run(queue, group_process, tmp_path):
+    """A run whose launcher is about to end while a descendant is still alive and a plausible
+    output file sits in the work directory."""
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    private = _extractor_private_path(proc)
+    private.write_bytes(b"looks complete")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    assert _pid_alive(proc.child_pid)
+    return task, proc, work_path
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, -9], ids=["success", "failure", "killed"])
+def test_launcher_exit_with_a_surviving_writer_publishes_and_cleans_nothing(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch, exit_code
+):
+    queue, _rpc, db_path = queue_env()
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 0.3)
+    signalled = []
+    real_killpg = os.killpg
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signalled.append(sig) or real_killpg(pgid, sig))
+    started_next = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: started_next.append(True))
+    task, proc, work_path = _surviving_writer_run(queue, group_process, tmp_path)
+    started_next.clear()
+
+    proc.launcher_dies(exit_code)
+
+    assert task.status == "active"  # nothing is decided while a writer may remain
+    assert started_next == []
+    assert group_timers(lambda: task.status == "error")
+    assert "kept its files" in task.error and "published nothing" in task.error
+    assert not (tmp_path / "movie.mp4").exists() and task.output_path == ""
+    assert (work_path / "movie.mp4").read_bytes() == b"looks complete"  # directory preserved
+    assert _persisted_row(db_path, task.id)["status"] == "error"
+    assert started_next == [True]  # the queue is not stranded
+    assert queue._extractor_groups  # still owned: it is not forgotten
+    assert _pid_alive(proc.child_pid)  # and nobody signalled a group after the launcher was reaped
+    assert set(signalled) <= {0}
+    # Late or duplicate events cannot bypass the protection.
+    proc.finished.emit(0, 0)
+    assert task.status == "error" and task.output_path == ""
+    assert (work_path / "movie.mp4").exists()
+
+
+def test_launcher_exit_publishes_once_the_group_empties_within_the_window(
+    queue_env, group_process, group_timers, tmp_path
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _surviving_writer_run(queue, group_process, tmp_path)
+    proc.launcher_dies(0)
+    assert task.status == "active"
+    os.kill(proc.child_pid, signal.SIGKILL)  # the straggler finishes on its own
+
+    assert group_timers(lambda: task.status == "completed")
+    assert (tmp_path / "movie.mp4").read_bytes() == b"looks complete"
+    _assert_no_work_dirs(tmp_path)
+    assert queue._extractor_groups == {}
+
+
+def test_ordinary_successful_completion_is_immediate_and_forgets_the_run(
+    queue_env, group_process, tmp_path
+):
+    queue, _rpc, _db_path = queue_env()
+    group_process.script = "echo 0; exit 0"  # no descendant at all
+    try:
+        task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    finally:
+        group_process.script = "sleep 60 & echo $!; wait"
+    private = _extractor_private_path(proc)
+    private.write_bytes(b"media")
+    proc.emit_output(f"{FINAL_PATH_MARKER}{private}\n")
+    proc.popen.wait()
+
+    proc.finish(0)
+
+    assert task.status == "completed"
+    assert (tmp_path / "movie.mp4").read_bytes() == b"media"
+    assert queue._extractor_groups == {}
+    _assert_no_work_dirs(tmp_path)
+
+
+def _stop_misses_the_group(monkeypatch):
+    """The group signal lands as ESRCH, as when the launcher did not yet lead a group, while its
+    worker is alive: only the launcher dies."""
+    real = os.killpg
+
+    def missed(pgid, sig):
+        if sig == signal.SIGKILL:
+            raise ProcessLookupError
+        return real(pgid, sig)
+
+    monkeypatch.setattr(queue_module.extractor_group.os, "killpg", missed)
+    # And the launcher cannot be shown to lead its group at that instant.
+    monkeypatch.setattr(queue_module.extractor_group.os, "getpgid", lambda pid: pid + 1, raising=False)
+
+
+def test_unverifiable_group_during_stop_is_never_confirmed_and_never_strands_the_task(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    """Finding 2: the stop could not be shown to reach the group. It must not be taken as confirmed,
+    must not strand the task, and must not let the directory be reused."""
+    queue, _rpc, _db_path = queue_env()
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 0.3)
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"x")
+    _stop_misses_the_group(monkeypatch)
+
+    queue.pause(task.id)
+
+    assert group_timers(lambda: task.status == "paused")
+    assert proc.popen.poll() is not None and _pid_alive(proc.child_pid)  # the worker really survived
+    assert task.id not in queue._extractor_paused_work
+    assert task.id not in queue._extractor_work
+    assert work_path.exists()  # not cleaned, not reused
+    queue.resume(task.id)
+    assert _extractor_private_path(group_process.instances[-1]).parent != work_path
+    # A late finished signal from the old launcher cannot bypass the protection.
+    proc.finished.emit(-9, 0)
+    assert work_path.exists()
+
+
+def test_unverifiable_group_during_cancel_keeps_the_directory(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    _stop_misses_the_group(monkeypatch)
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 0.3)
+    done = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: done.append(True))
+
+    queue._retire_extractor_run(task.id)
+
+    assert group_timers(lambda: done == [True])
+    assert work_path.exists()
+    assert _pid_alive(proc.child_pid)
+
+
+def test_shutdown_while_a_launcher_exit_is_settling_reaches_no_deleted_objects(
+    queue_env, group_process, group_timers, tmp_path, monkeypatch
+):
+    queue, _rpc, _db_path = queue_env()
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_SHUTDOWN_SECONDS", 0.2)
+    task, proc, work_path = _surviving_writer_run(queue, group_process, tmp_path)
+    proc.launcher_dies(0)  # settling begins, writer alive
+
+    queue.stop_extractors_for_shutdown()
+
+    group_timers(lambda: False, seconds=0.5)  # let any stray timer fire
+    assert task.status == "active" and task.output_path == ""  # nothing decided during quit
+    assert (work_path / "movie.mp4").exists()
+    assert queue._extractor_groups == {}
+
+
+# --- One completion path per group stop: the generic force timer must not compete -------------
+
+
+class _FakeClock:
+    """A controllable `time` for the queue module: only monotonic() is overridden."""
+
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def monotonic(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def held_timers(monkeypatch):
+    """Capture every QTimer.singleShot so a test fires them in the order it chooses."""
+    held = []
+    monkeypatch.setattr(queue_module.QTimer, "singleShot", lambda ms, cb: held.append((ms, cb)))
+    return held
+
+
+def _fire(held, ms):
+    ready = [item for item in held if item[0] == ms]
+    for item in ready:
+        held.remove(item)
+        item[1]()
+    return len(ready)
+
+
+def _launcher_reaped_writer_alive(proc):
+    """Qt has reaped the launcher (NotRunning) but its descendant still writes."""
+    proc.popen.kill()
+    proc.popen.wait()
+    proc.state_value = proc.NotRunning
+    assert _pid_alive(proc.child_pid)
+
+
+def test_force_timer_cannot_complete_a_group_stop_ahead_of_its_settlement_on_pause(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"resumable")
+    _launcher_reaped_writer_alive(proc)
+
+    queue.pause(task.id)
+    assert _fire(held_timers, 5000) == 1  # adverse order: the generic force path runs first
+
+    assert task.status == "active" and task.phase == "pausing"  # it completed nothing
+    assert task.id in queue._extractor_pause_pending
+    assert task.id not in queue._extractor_paused_work
+    clock.now += queue_module._EXTRACTOR_STOP_SECONDS + 0.1
+    _fire(held_timers, 25)  # the group's own deadline
+
+    assert task.status == "paused"
+    assert task.id not in queue._extractor_paused_work and task.id not in queue._extractor_work
+    assert work_path.exists() and (work_path / "movie.mp4.part").exists()
+    assert _pid_alive(proc.child_pid)
+    queue.resume(task.id)
+    assert _extractor_private_path(group_process.instances[-1]).parent != work_path
+
+
+def test_force_timer_cannot_complete_a_group_stop_ahead_of_its_settlement_on_cancel(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"x")
+    started = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: started.append(True))
+    _launcher_reaped_writer_alive(proc)
+
+    queue._retire_extractor_run(task.id)
+    assert _fire(held_timers, 5000) == 1  # adverse order
+
+    assert work_path.exists() and started == []  # not cleaned, not finished
+    clock.now += queue_module._EXTRACTOR_STOP_SECONDS + 0.1
+    _fire(held_timers, 25)
+
+    assert started == [True]  # the queue moves on exactly once, on the group verdict
+    assert work_path.exists() and (work_path / "movie.mp4.part").exists()  # unconfirmed: never cleaned
+    assert _pid_alive(proc.child_pid)
+
+
+def test_a_launcher_that_never_exits_cannot_strand_a_group_stop(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    proc.kill = lambda: None  # the launcher ignores the kill and never finishes
+    real = os.killpg
+    monkeypatch.setattr(
+        queue_module.extractor_group.os, "killpg",
+        lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError) if sig == signal.SIGKILL else real(pgid, sig),
+    )
+
+    queue.pause(task.id)
+    assert task.status == "active" and proc.state() == group_process.Running
+    _fire(held_timers, 5000)  # the force path may fire; it must neither finish nor double-finish it
+    assert task.status == "active"
+    clock.now += queue_module._EXTRACTOR_STOP_SECONDS + 0.1
+    _fire(held_timers, 25)
+
+    assert task.status == "paused"  # bounded: not stuck
+    assert task.id not in queue._extractor_paused_work and work_path.exists()
+    _fire(held_timers, 5000)
+    assert task.status == "paused"
+
+
+def test_force_timer_still_stops_non_group_candidates_in_a_mixed_stop(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, grouped, _work = _group_start(queue, group_process, tmp_path)
+    _launcher_reaped_writer_alive(grouped)
+    plain = _FakeQProcess(queue)
+    plain.state_value = plain.Running  # a non-group process (HLS, Windows helper, ...) that ignores terminate()
+    plain.finish_on_terminate = False
+    done = []
+
+    queue._stop_engine_process((grouped, plain), None, lambda: done.append(True))
+    assert plain.terminate_calls == 1
+    _fire(held_timers, 5000)
+
+    assert plain.kill_calls == 1  # the required force-stop still applies to it
+    assert grouped.kill_calls == 0 and done == []  # but not to the group-managed one
+    clock.now += queue_module._EXTRACTOR_STOP_SECONDS + 0.1
+    _fire(held_timers, 25)
+    assert done == [True]  # one completion, after both are settled
+
+
+def test_group_stop_is_decided_by_its_settlement_in_the_real_event_loop(
+    queue_env, group_process, tmp_path, monkeypatch
+):
+    """Production 5000 ms force timer on the real Qt event loop. The group deadline is placed after it
+    (a test-only constant) so the adverse ordering holds by construction, not by how early a coarse
+    timer happens to fire."""
+    monkeypatch.setattr(queue_module, "_EXTRACTOR_STOP_SECONDS", 5.4)
+    queue, _rpc, _db_path = queue_env()
+    paused, pproc, pwork = _group_start(queue, group_process, tmp_path)
+    cancelled, cproc, cwork = _group_start(queue, group_process, tmp_path)
+    for proc in (pproc, cproc):
+        _launcher_reaped_writer_alive(proc)
+    started = []
+    monkeypatch.setattr(queue, "_maybe_start_next", lambda: started.append(True))
+    began = time.monotonic()
+
+    queue.pause(paused.id)
+    queue._retire_extractor_run(cancelled.id)
+    app = QCoreApplication.instance()
+    end = began + 9
+    while time.monotonic() < end and not (paused.status == "paused" and len(started) >= 2):
+        app.processEvents()
+        time.sleep(0.01)
+    elapsed = time.monotonic() - began
+
+    assert paused.status == "paused" and started == [True, True]  # the pause and the cancel, once each
+    assert elapsed >= 5.3  # decided by the group verdict, not by the force timer's 5.0 s
+    assert paused.id not in queue._extractor_paused_work
+    assert pwork.exists() and cwork.exists()  # neither reused nor cleaned
+    assert _pid_alive(pproc.child_pid) and _pid_alive(cproc.child_pid)
+
+
+# --- L3 findings: confirmation needs the launcher reaped; ownership outlives an unconfirmed operation ----
+
+
+def test_an_absent_group_while_the_launcher_still_runs_cannot_authorize_reuse_or_cleanup(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    """L3-1. The launcher has not become a group leader, so no group of its id exists (ESRCH), yet the
+    launcher is alive. That must not read as 'confirmed'."""
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    group_process.leader = False
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"resumable")
+    proc.ignore_kill = True  # the requested SIGKILL has not landed: the launcher is unreaped
+
+    queue.pause(task.id)
+
+    assert proc.state() == group_process.Running
+    assert task.status == "active" and task.phase == "pausing"  # not paused, not reusable, not cleaned
+    assert task.id not in queue._extractor_paused_work and work_path.exists()
+    # The kill lands: the launcher is reaped and no group ever existed. Now, and only now, it is confirmed,
+    # and the legitimate partial download is still resumed in place.
+    proc.ignore_kill = False
+    proc.kill()
+    _fire(held_timers, 25)
+    assert task.status == "paused" and task.id in queue._extractor_paused_work
+    assert (work_path / "movie.mp4.part").read_bytes() == b"resumable"
+    assert queue._extractor_groups == {}
+
+
+def _unconfirmed_pause_with_an_unreaped_launcher(queue, group_process, tmp_path, held_timers, monkeypatch, clock):
+    """A launcher that does not die: the group signal misses and the launcher ignores the kill. Returns
+    after the stop's own deadline has finished the queue operation."""
+    signalled = []
+    real = os.killpg
+    refuse = [True]
+
+    def killpg(pgid, sig):
+        signalled.append((pgid, sig))
+        if sig == signal.SIGKILL and refuse[0]:
+            raise ProcessLookupError
+        return real(pgid, sig)
+
+    monkeypatch.setattr(queue_module.extractor_group.os, "killpg", killpg)
+    group_process.script = "echo 0; exec sleep 60"  # the launcher is the only member of its group
+    task, proc, work_path = _group_start(queue, group_process, tmp_path)
+    (work_path / "movie.mp4.part").write_bytes(b"x")
+    proc.ignore_kill = True
+    queue.pause(task.id)
+    assert task.status == "active"
+    clock.now += queue_module._EXTRACTOR_STOP_SECONDS + 0.1
+    _fire(held_timers, 25)
+    return task, proc, work_path, signalled, refuse
+
+
+def test_unconfirmed_timeout_finishes_the_operation_but_keeps_the_unreaped_launcher_owned(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    """L3-2. The deadline releases the queue operation, not the process. Shutdown then accounts for it."""
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, proc, work_path, signalled, refuse = _unconfirmed_pause_with_an_unreaped_launcher(
+        queue, group_process, tmp_path, held_timers, monkeypatch, clock)
+
+    assert task.status == "paused"  # the queue progressed
+    assert task.id not in queue._extractor_paused_work and work_path.exists()  # unconfirmed: not reused, not cleaned
+    assert proc in queue._extractor_groups  # ownership retained
+    assert proc.popen.poll() is None and proc.state() == group_process.Running  # the launcher is still unreaped
+
+    refuse[0] = False  # the system lets the signal through when quit asks again
+    proc.ignore_kill = False
+    queue.stop_extractors_for_shutdown()
+
+    assert proc.popen.poll() is not None  # shutdown reached and ended the retained run
+    assert queue._extractor_groups == {}
+    assert work_path.exists()  # quit never cleans
+
+
+def test_late_launcher_completion_releases_only_its_own_record_and_cannot_disturb_a_newer_run(
+    queue_env, group_process, held_timers, tmp_path, monkeypatch
+):
+    clock = _FakeClock()
+    monkeypatch.setattr(queue_module, "time", clock)
+    queue, _rpc, _db_path = queue_env()
+    task, old, old_work, signalled, _refuse = _unconfirmed_pause_with_an_unreaped_launcher(
+        queue, group_process, tmp_path, held_timers, monkeypatch, clock)
+    old_pgid = old.popen.pid
+
+    queue.resume(task.id)  # a newer run of the same task
+    new = group_process.instances[-1]
+    new_work = _extractor_private_path(new).parent
+    assert new is not old and new_work != old_work
+    assert old in queue._extractor_groups and new in queue._extractor_groups
+    signalled.clear()
+
+    old.launcher_dies(-9)  # the old launcher finally exits, long after its stop gave up
+
+    assert old not in queue._extractor_groups  # its record is released: exited and its group is empty
+    assert new in queue._extractor_groups  # the newer run is untouched
+    assert queue._extractor_procs[task.id] is new and task.status == "active"
+    assert new.popen.poll() is None and new_work.exists()
+    assert not any(pgid == old_pgid and sig != 0 for pgid, sig in signalled)  # nothing signalled after the reap
+    old.finished.emit(-9, 0)  # a duplicate or late event is inert too
+    assert queue._extractor_procs[task.id] is new and task.status == "active"
+    assert old_work.exists()
+
+
+def test_a_launcher_that_fails_to_start_is_released_even_though_qt_reports_it_late(
+    queue_env, group_process, tmp_path
+):
+    """Qt reports FailedToStart after start() returned, while the forked child is still a zombie member of
+    its group. That report means the program never ran, so the record must not wait for a probe."""
+    queue, _rpc, _db_path = queue_env()
+    group_process.script = "echo 0; exec sleep 60"
+    tid = queue.add_url("https://www.youtube.com/watch?v=fake", out_dir=str(tmp_path), filename="movie.mp4")
+    task = queue.tasks[tid]
+    queue._launch_extractor(task)
+    proc = group_process.instances[-1]
+    assert proc in queue._extractor_groups  # owned from the start
+    proc.popen.kill()  # exec failed in the child: it died, but nobody has reaped it yet (a zombie)
+    time.sleep(0.05)
+
+    proc.fail_to_start()
+
+    assert task.status == "error" and "failed to start" in task.error
+    assert queue._extractor_groups == {} and queue._extractor_procs == {}
+    _assert_no_work_dirs(tmp_path)

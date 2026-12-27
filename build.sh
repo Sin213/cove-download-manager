@@ -32,6 +32,7 @@ cat > "$STAGED_RECIPE/requirements.txt" <<EOF
 PySide6>=6.5
 requests>=2.32.4
 yt-dlp>=2025.1.0
+pycryptodomex>=3.20
 ${HERE}
 EOF
 # Refresh bundled icon — once into the staged recipe (for python-appimage's
@@ -52,6 +53,11 @@ PYAPPIMG="${PYAPPIMG:-$HOME/.local/bin/python-appimage}"
 SRC_DIR="Cove Download Manager-${ARCH}"
 [ -d "$SRC_DIR" ] || { echo "AppDir '$SRC_DIR' not found" >&2; exit 1; }
 mv "$SRC_DIR" Cove.AppDir
+
+if ! python3 packaging/ffmpeg/install.py Cove.AppDir; then
+    rm -rf Cove.AppDir
+    exit 1
+fi
 
 # Locate appimagetool (python-appimage caches it).
 APPIMAGETOOL="$HOME/.cache/python-appimage/bin/.appimagetool-continuous.appdir.${ARCH}/AppRun"

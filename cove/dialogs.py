@@ -53,10 +53,21 @@ from .config import (
     Settings,
 )
 from .debrid import DebridError
+from .extractor import (
+    AUDIO_CHOICES,
+    AUDIO_LABELS,
+    CONTAINER_LABELS,
+    VIDEO_CONTAINERS,
+    VideoInfo,
+    VideoInfoUnavailable,
+    format_duration,
+    is_single_http_url,
+)
 from .indexer_editor import IndexerEditorDialog
 from .netiface import ANY_INTERFACE, ANY_INTERFACE_LABEL, list_interfaces
 from .output_paths import OutputPathError, validate_public_filename
 from .search.indexers import CustomTorznabIndexer, new_custom_indexer_id
+from .video_info import VideoInfoLookup
 # Display-only byte formatting, reused rather than reimplemented: Cove already
 # has exactly two of these and a third would be one too many. This is the one
 # that renders a zero-length entry as "0 B" instead of a placeholder, which a
@@ -290,6 +301,227 @@ def torrent_file_problem(path) -> str:
     except OSError:
         return "That .torrent file could not be opened."
     return ""
+
+
+class AddVideoDialog(QDialog):
+    """Paste a video URL, optionally look up its resolutions, choose one and a format.
+
+    Auto is the default for both and needs no lookup. `lookup_plan(url)` is the queue's
+    network-policy gate for a lookup: it returns the engine and the bound
+    source address, or raises VideoInfoUnavailable. Without one the lookup is
+    unavailable and the dialog only offers Auto.
+
+    "Audio only" swaps the video choices for an audio format and quality. Each mode
+    keeps its own selections, and only the current mode's are ever reported.
+    """
+
+    AUTO_LABEL = "Auto (best up to 1080p)"
+    FORMAT_AUTO_LABEL = "Auto"
+
+    def __init__(self, parent=None, lookup_plan=None):
+        super().__init__(parent)
+        self.setWindowTitle("Download video")
+        self.setMinimumWidth(560)
+        self._lookup_plan = lookup_plan
+        self._status_texts = ("", "")  # for a video, for audio only
+        self._serial = 0
+        self._lookup = VideoInfoLookup(self)
+        self._lookup.done.connect(self._on_lookup_done)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(14)
+        _title_block(layout, "Download video", "Paste one video page URL.")
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://...")
+        self.url.textChanged.connect(self._url_changed)
+        layout.addWidget(self.url)
+
+        row = QHBoxLayout()
+        self.info_btn = QPushButton("Get video info")
+        # Enter in the URL field keeps meaning Download.
+        self.info_btn.setAutoDefault(False)
+        self.info_btn.setEnabled(False)
+        self.info_btn.clicked.connect(self._info_clicked)
+        self.status = QLabel("")
+        self.status.setProperty("role", "muted")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+        row.addWidget(self.info_btn)
+        row.addWidget(self.status, 1)
+        layout.addLayout(row)
+
+        # The title comes from the remote site: show it as inert text only.
+        self.info_title = QLabel("")
+        self.info_title.setWordWrap(True)
+        self.info_title.setTextFormat(Qt.PlainText)
+        self.info_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.info_title.hide()
+        layout.addWidget(self.info_title)
+        self.info_meta = QLabel("")
+        self.info_meta.setProperty("role", "muted")
+        self.info_meta.setTextFormat(Qt.PlainText)
+        self.info_meta.hide()
+        layout.addWidget(self.info_meta)
+
+        self._form = form = QFormLayout()
+        form.setSpacing(10)
+        self.mode = QComboBox()
+        self.mode.addItem("Video", False)
+        self.mode.addItem("Audio only", True)
+        form.addRow("Download", self.mode)
+        self.quality = QComboBox()
+        form.addRow("Quality", self.quality)
+        # The output format does not depend on a lookup, so it is always offered.
+        self.format = QComboBox()
+        self.format.addItem(self.FORMAT_AUTO_LABEL, "")
+        for container in VIDEO_CONTAINERS:
+            self.format.addItem(CONTAINER_LABELS[container], container)
+        form.addRow("Format", self.format)
+        self.audio_format = QComboBox()
+        for fmt, label in AUDIO_LABELS.items():
+            self.audio_format.addItem(label, fmt)
+        form.addRow("Format", self.audio_format)
+        self.audio_quality = QComboBox()
+        form.addRow("Audio quality", self.audio_quality)
+        layout.addLayout(form)
+        self._reset_quality()
+        self._mp3_quality = 0
+        self._audio_format_changed()
+        self.audio_format.currentIndexChanged.connect(self._audio_format_changed)
+        self._mode_changed()
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+
+        layout.addWidget(_make_buttons(self, ok_text="Download"))
+
+    def get_url(self) -> str:
+        return self.url.text().strip()
+
+    def _audio_only(self) -> bool:
+        return self.mode.currentData() is True
+
+    def get_video_height(self) -> int:
+        """The chosen pixel height, or 0 for Auto and for audio only."""
+        height = self.quality.currentData()
+        return height if type(height) is int and height > 0 and not self._audio_only() else 0
+
+    def get_video_container(self) -> str:
+        """The chosen container ("mp4", "mkv" or "webm"), or "" for Auto and for audio only."""
+        container = self.format.currentData()
+        return container if container in VIDEO_CONTAINERS and not self._audio_only() else ""
+
+    def get_audio_choice(self) -> str:
+        """The chosen audio output (a key of AUDIO_CHOICES), or "" for a video."""
+        return self.audio_quality.currentData() if self._audio_only() else ""
+
+    def _mode_changed(self) -> None:
+        """Show the current mode's choices. Nothing is looked up again or forgotten."""
+        audio = self._audio_only()
+        video_rows, audio_rows = (self.quality, self.format), (self.audio_format, self.audio_quality)
+        # Hide first: showing all four rows even briefly makes the dialog taller for good.
+        for field in video_rows if audio else audio_rows:
+            self._form.setRowVisible(field, False)
+        for field in audio_rows if audio else video_rows:
+            self._form.setRowVisible(field, True)
+        self.status.setText(self._status_texts[audio])
+
+    def _audio_format_changed(self) -> None:
+        """Offer that format's qualities, going back to the last MP3 bitrate for MP3."""
+        if self.audio_quality.count() > 1:
+            self._mp3_quality = self.audio_quality.currentIndex()
+        fmt = self.audio_format.currentData()
+        self.audio_quality.clear()
+        for choice, (choice_format, kbps) in AUDIO_CHOICES.items():
+            if choice_format == fmt:
+                self.audio_quality.addItem(f"{kbps} kbps" if fmt == "mp3" else "Best available", choice)
+        selectable = self.audio_quality.count() > 1
+        self.audio_quality.setEnabled(selectable)
+        if selectable:
+            self.audio_quality.setCurrentIndex(self._mp3_quality)
+
+    def _reset_quality(self) -> None:
+        self.quality.clear()
+        self.quality.addItem(self.AUTO_LABEL, 0)
+        self.quality.setEnabled(False)
+
+    def _set_status(self, text: str, error: bool = False, *, audio_text: str | None = None) -> None:
+        """`audio_text` is what to say instead while "Audio only" is selected."""
+        self._status_texts = (text, text if audio_text is None else audio_text)
+        self.status.setText(self._status_texts[self._audio_only()])
+        self.status.setProperty("role", "error" if error else "muted")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+
+    def _invalidate(self) -> None:
+        """Forget everything learned about the previous address."""
+        self._serial += 1
+        self._lookup.cancel()
+        self.info_btn.setText("Get video info")
+        self.info_title.hide()
+        self.info_meta.hide()
+        self._reset_quality()
+        self._set_status("")
+
+    def _url_changed(self, _text: str) -> None:
+        self._invalidate()
+        self.info_btn.setEnabled(self._lookup_plan is not None and bool(self.get_url()))
+
+    def _info_clicked(self) -> None:
+        if self._lookup.running:
+            self._invalidate()
+            self._set_status("Lookup cancelled.")
+            return
+        url = self.get_url()
+        if not is_single_http_url(url):
+            self._set_status("Enter one HTTP or HTTPS URL.", error=True)
+            return
+        self._invalidate()
+        try:
+            executable, source_address = self._lookup_plan(url)
+        except VideoInfoUnavailable as exc:
+            self._lookup_failed(str(exc))
+            return
+        self.info_btn.setText("Cancel lookup")
+        self._set_status("Getting video info...")
+        self._lookup.start(self._serial, executable, url, source_address)
+
+    def _lookup_failed(self, error: str) -> None:
+        self._set_status(
+            f"{error} You can still download with Auto.", error=True,
+            audio_text=f"{error} You can still download the audio.",
+        )
+
+    def _on_lookup_done(self, serial: int, info: VideoInfo | None, error: str) -> None:
+        if serial != self._serial:
+            return
+        self.info_btn.setText("Get video info")
+        if info is None:
+            self._lookup_failed(error)
+            return
+        self.info_title.setText(info.title or "Untitled video")
+        self.info_title.show()
+        self.info_meta.setText(
+            f"Duration {format_duration(info.duration)}" if info.duration else "Duration unavailable"
+        )
+        self.info_meta.show()
+        for choice in info.choices:
+            self.quality.addItem(choice.label, choice.height)
+        self.quality.setEnabled(bool(info.choices))
+        self._set_status(
+            "Choose a resolution below." if info.choices
+            else "No selectable resolutions were found. Auto will be used.",
+            audio_text="",
+        )
+
+    def done(self, result: int) -> None:
+        self._serial += 1
+        self._lookup.cancel()
+        super().done(result)
+
+    def accept(self) -> None:
+        if not is_single_http_url(self.get_url()):
+            QMessageBox.warning(self, "Download video", "Enter one HTTP or HTTPS URL.")
+            return
+        super().accept()
 
 
 class AddDownloadDialog(QDialog):
